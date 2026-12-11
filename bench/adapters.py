@@ -21,7 +21,7 @@ import signal
 import socket
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -300,6 +300,10 @@ class MlxAdapter(EngineAdapter):
         }
 
     # ------------------------------------------------------------- decode
+    def _checkpoint(self) -> Callable[[], None] | None:
+        """Only adapters with reversible single-token updates can look past EOS."""
+        return None
+
     def decode(self, n: int, stop_at_eos: bool = True) -> dict[str, Any]:
         """Greedy decode n-1 more tokens after the prefill token (pipelined)."""
         import mlx.core as mx
@@ -319,12 +323,31 @@ class MlxAdapter(EngineAdapter):
             if stop_at_eos and eos_index is not None:
                 break
             cur = step(cur) if nxt is None else nxt
-            # Observe the first new token before queuing more work for TTFT.
-            # Only fixed-length runs can safely advance past an unobserved EOS.
-            if not stop_at_eos and 1 < i < n - 1:
+            nxt = None
+            tok = None
+            # Observe the first new token before any lookahead for TTFT.
+            if 1 < i < n - 1 and not stop_at_eos:
                 nxt = step(cur)
                 mx.async_eval(nxt)
-            tok = int(cast("int", cur.item()))
+            elif 1 < i < n - 1 and (rollback := self._checkpoint()) is not None:
+                # Overlap CPU graph construction with the current GPU step.
+                # Submit only after observing cur, when old buffers can be donated.
+                if i == 2:
+                    mx.async_eval(cur)
+                try:
+                    nxt = step(cur)
+                    tok = int(cast("int", cur.item()))
+                except BaseException:
+                    rollback()
+                    raise
+                if tok in self.eos_ids:
+                    rollback()
+                    nxt = None
+                del rollback
+                if nxt is not None:
+                    mx.async_eval(nxt)
+            if tok is None:
+                tok = int(cast("int", cur.item()))
             times.append(time.perf_counter())
             tokens.append(tok)
             if tok in self.eos_ids and eos_index is None:
@@ -405,6 +428,43 @@ class InklingKVAdapter(MlxAdapter):
 
         self._prompt_sha256 = sha256_tokens(tokens)
         return super().prefill(tokens, progress=progress)
+
+    def _checkpoint(self) -> Callable[[], None] | None:
+        """Keep MLX graph references for one unscheduled step of a single sequence."""
+        from inkling_kv import GlobalKVCache, SlidingRingKVCache
+
+        def alias(x):
+            return tuple(part[:] for part in x) if isinstance(x, tuple) else x[:]
+
+        saved = []
+        for cl in self.cache:
+            kv, conv = cl.caches
+            if not isinstance(kv, SlidingRingKVCache) and kv.offset >= kv.capacity:
+                return None
+            # Full slices preserve the prior graph through MLX assignments.
+            # Convolution updates replace slots, so a shallow list suffices.
+            saved.append(
+                (
+                    kv,
+                    kv.offset,
+                    alias(kv.keys),
+                    alias(kv.values),
+                    getattr(kv, "_fetched", None),
+                    conv,
+                    conv.cache.copy(),
+                )
+            )
+
+        def rollback() -> None:
+            for kv, offset, keys, values, fetched, conv, slots in saved:
+                kv.offset, kv.keys, kv.values = offset, keys, values
+                if isinstance(kv, SlidingRingKVCache):
+                    kv._fetched = fetched
+                elif isinstance(kv, GlobalKVCache):
+                    kv._end = kv._written = offset
+                conv.cache = slots
+
+        return rollback
 
     def _snapshot_identity(self, prompt_sha256=None):
         return {
