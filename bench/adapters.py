@@ -517,6 +517,7 @@ class OmlxAdapter(EngineAdapter):
         self,
         model: str,
         *,
+        revision: str | None = None,
         omlx_bin: str = "omlx",
         model_dir: str = "~/.omlx-bench/models",
         model_name: str = "inkling-2-mini",
@@ -525,6 +526,7 @@ class OmlxAdapter(EngineAdapter):
         log_path: str | None = None,
     ):
         self.model_id = model
+        self.revision = revision
         self.omlx_bin = os.path.expanduser(omlx_bin)
         self.model_dir = Path(os.path.expanduser(model_dir))
         self.model_name = model_name
@@ -548,38 +550,40 @@ class OmlxAdapter(EngineAdapter):
         )
         src = Path(self.model_id)
         if not src.exists():
-            src = Path(snapshot_download(self.model_id))
+            src = Path(snapshot_download(self.model_id, revision=self.revision))
         self.model_dir.mkdir(parents=True, exist_ok=True)
         link = self.model_dir / self.model_name
-        if not link.exists():
-            link.symlink_to(src.resolve() if src.is_symlink() else src)
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to(src.resolve())
+        elif link.resolve() != src.resolve():
+            raise ValueError(f"oMLX model path {link} does not point to requested snapshot {src}")
         self.tokenizer = AutoTokenizer.from_pretrained(str(src))
         self.port = _free_port()
         self.base = f"http://127.0.0.1:{self.port}"
-        log = open(self.log_path or os.devnull, "w")  # noqa: SIM115 - handed to the server
         t0 = time.perf_counter()
-        self.proc = subprocess.Popen(
-            [
-                self.omlx_bin,
-                "serve",
-                "--model-dir",
-                str(self.model_dir),
-                "--port",
-                str(self.port),
-                "--no-cache",
-                "--max-concurrent-requests",
-                "1",
-                "--log-level",
-                "info",
-            ],
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        with open(self.log_path or os.devnull, "w") as log:
+            self.proc = subprocess.Popen(
+                [
+                    self.omlx_bin,
+                    "serve",
+                    "--model-dir",
+                    str(self.model_dir),
+                    "--port",
+                    str(self.port),
+                    "--no-cache",
+                    "--max-concurrent-requests",
+                    "1",
+                    "--log-level",
+                    "info",
+                ],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         self.client = httpx.Client(timeout=httpx.Timeout(3600.0, connect=5.0))
-        deadline = time.time() + self.startup_timeout
+        deadline = time.monotonic() + self.startup_timeout
         models = None
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(
                     f"omlx exited early (code {self.proc.returncode}); see {self.log_path}"
@@ -708,11 +712,19 @@ class OmlxAdapter(EngineAdapter):
                     self.proc.wait(timeout=10)
                 except Exception:
                     pass
+        started = self.proc is not None
         self.proc = None
-        backup = getattr(self, "_settings_backup", None)
-        if backup is not None:
-            self._settings_path.write_bytes(backup)
-            self._settings_backup = None
+        client = getattr(self, "client", None)
+        try:
+            if client is not None:
+                client.close()
+                del self.client
+        finally:
+            if started:
+                if self._settings_backup is None:
+                    self._settings_path.unlink(missing_ok=True)
+                else:
+                    self._settings_path.write_bytes(self._settings_backup)
 
 
 def make_adapter(engine: str, model: str, **kw) -> EngineAdapter:
@@ -729,6 +741,6 @@ def make_adapter(engine: str, model: str, **kw) -> EngineAdapter:
         adapter = InklingKVAdapter if engine == "inkling-kv" else MlxAdapter
         return adapter(model, **{k: v for k, v in kw.items() if k in allowed})
     if engine == "omlx":
-        allowed = {"reasoning_effort", "log_path"}
+        allowed = {"revision", "reasoning_effort", "log_path"}
         return OmlxAdapter(model, **{k: v for k, v in kw.items() if k in allowed})
     raise ValueError(f"unknown engine {engine}")

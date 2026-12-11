@@ -143,3 +143,20 @@ class BenchTests(unittest.TestCase):
                 read_uncached(path)
             with patch("os.write", side_effect=[0, 3]), self.assertRaises(OSError):
                 write_uncached(path, b"123")
+
+    def test_omlx_revision_client_and_settings_cleanup(self):
+        from bench.adapters import OmlxAdapter
+
+        a = make_adapter("omlx", "test", revision="pinned")
+        assert isinstance(a, OmlxAdapter)
+        self.assertEqual(a.revision, "pinned")
+        with tempfile.TemporaryDirectory() as tmp:
+            a._settings_path = Path(tmp) / "settings.json"
+            a._settings_backup = None
+            a._settings_path.write_text("server overrides")
+            a.proc = Mock()
+            a.client = Mock()
+            client = a.client
+            a.close()
+            client.close.assert_called_once()
+            self.assertFalse(a._settings_path.exists())
