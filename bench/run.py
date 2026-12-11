@@ -108,6 +108,9 @@ def parse_args(argv=None):
         "--needle", action="store_true", help="context benchmark with multi-needle recall"
     )
     p.add_argument("--ssd-roundtrip", action="store_true")
+    p.add_argument(
+        "--audit-eos", action="store_true", help="verify rollback and continuation after forced EOS"
+    )
     p.add_argument("--ssd-read-threads", type=int, default=4)
     p.add_argument("--ssd-read-chunk-mib", type=int, default=4)
     p.add_argument("--ssd-sweep", action="store_true", help="sweep raw reads at 128K")
@@ -142,6 +145,8 @@ def main(argv=None):
         raise ValueError("positive decode count and nonempty context list required")
     if a.golden and a.engine == "omlx":
         raise ValueError("golden token comparison requires an engine returning token IDs")
+    if a.audit_eos and (not a.ssd_roundtrip or a.decode_tokens < 6):
+        raise ValueError("--audit-eos requires --ssd-roundtrip and at least six tokens")
     if a.ssd_roundtrip and (a.engine != "inkling-kv" or a.decode_tokens < 2):
         raise ValueError("--ssd-roundtrip requires inkling-kv and at least two decode tokens")
     if a.ssd_roundtrip:
@@ -314,6 +319,9 @@ def main(argv=None):
                     if a.ssd_roundtrip:
                         from .ssd_roundtrip import roundtrip
 
+                        if a.audit_eos:
+                            descriptors = len(os.listdir("/dev/fd"))
+                            workers = set(threading.enumerate())
                         rec = roundtrip(
                             adapter,
                             ids,
@@ -322,8 +330,22 @@ def main(argv=None):
                             a.decode_tokens,
                             threads=a.ssd_read_threads,
                             chunk_mib=a.ssd_read_chunk_mib,
+                            audit_eos=a.audit_eos,
                             do_sweep=a.ssd_sweep and ctx == 131072,
                         )
+                        if a.audit_eos:
+                            leaked = [
+                                t.name
+                                for t in set(threading.enumerate()) - workers
+                                if t.name.startswith("ThreadPoolExecutor")
+                            ]
+                            growth = len(os.listdir("/dev/fd")) - descriptors
+                            if leaked or growth > 0:
+                                raise RuntimeError(
+                                    f"SSD leak: {growth} extra descriptors, workers {leaked}"
+                                )
+                            rec["fd_growth"] = growth
+                            rec["leaked_workers"] = leaked
                         rows.append(emit(rec))
                         for mode in rec["reload_modes"]:
                             print(

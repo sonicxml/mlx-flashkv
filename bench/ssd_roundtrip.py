@@ -11,7 +11,38 @@ from bench.ssd_sweep import sweep
 from inkling_kv.slab_io import ReadConfig
 
 
-def roundtrip(adapter, ids, case, ctx, n, *, threads, chunk_mib, do_sweep):
+def check_eos(adapter, path: Path, check_path: Path, tokens: list[int], prompt: int) -> int:
+    """Force a previously unseen token to end generation inside the pipeline."""
+    index = next((i for i in range(2, len(tokens) - 3) if tokens[i] not in tokens[:i]), None)
+    if index is None:
+        raise RuntimeError("no distinct interior token for EOS audit")
+    adapter.load_kv(path)
+    adapter.decode(index + 1, stop_at_eos=False)
+    reference = adapter.save_kv(check_path)
+    adapter.reset()
+    adapter.load_kv(path)
+    original = adapter.eos_ids
+    try:
+        adapter.eos_ids = {tokens[index]}
+        ended = adapter.decode(index + 3)
+    finally:
+        adapter.eos_ids = original
+    if (
+        ended["eos_index"] != index
+        or ended["tokens"] != tokens[: index + 1]
+        or len(adapter.cache) != 48
+        or any(cl.caches[0].offset != prompt + index for cl in adapter.cache)
+    ):
+        raise RuntimeError("EOS changed token stream or visit offsets")
+    if adapter.save_kv(check_path)["payload_sha256"] != reference["payload_sha256"]:
+        raise RuntimeError("EOS rollback changed physical KV or conv state")
+    if adapter.decode(4, stop_at_eos=False)["tokens"] != tokens[index : index + 4]:
+        raise RuntimeError("invalid continuation after EOS")
+    adapter.reset()
+    return index
+
+
+def roundtrip(adapter, ids, case, ctx, n, *, threads, chunk_mib, do_sweep, audit_eos=False):
     root = Path(__file__).resolve().parent.parent / "kv_cache"
     root.mkdir(exist_ok=True)
     config = ReadConfig(threads, chunk_mib * 1024**2)
@@ -66,8 +97,12 @@ def roundtrip(adapter, ids, case, ctx, n, *, threads, chunk_mib, do_sweep):
             if not record["byte_exact"] or not record["token_identical"]:
                 raise RuntimeError(f"SSD correctness gate failed: {record}")
             modes.append(record)
+        eos_index = (
+            check_eos(adapter, path, check_path, warm["tokens"], len(ids)) if audit_eos else None
+        )
         return {
             "type": "ssd_roundtrip",
+            "audited_eos_index": eos_index,
             "target_tokens": ctx,
             "prompt_tokens": len(ids),
             "kv_bits": adapter.kv_bits,
