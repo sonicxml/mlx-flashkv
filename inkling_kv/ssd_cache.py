@@ -1,4 +1,4 @@
-"""Versioned, 16-KiB-aligned snapshots; one tensor of CPU staging at a time.
+"""Versioned, 16-KiB-aligned snapshots with shared MLX slab backing storage.
 
 All backing storage is preserved, including ring physical order and spare rows.
 Payload SHA hashes tensor bytes in manifest order (alignment padding excluded).
@@ -17,6 +17,7 @@ import numpy as np
 
 from bench.io_utils import F_FULLFSYNC, _set_nocache
 from inkling_kv.cache import GlobalKVCache, GlobalQuantizedKVCache, SlidingRingKVCache
+from inkling_kv.slab_io import ReadConfig, read_slab, reader_pool
 
 ALIGN = 16384
 HEADER_SIZE = 1024 * 1024
@@ -134,14 +135,22 @@ def _stats(header, seconds):
     }
 
 
-def load(path, identity):
-    """Verify identity and every byte before returning reconstructed MLX state."""
+def load(path, identity, *, verify=True, config=None):
+    """Restore state; validate identity/layout and optionally both v1 SHA checks."""
     from mlx_vlm.models.cache import ArraysCache, CacheList
 
     t0 = time.perf_counter()
-    phases = dict(open_and_header_s=0.0, raw_read_s=0.0, verify_s=0.0, mlx_convert_s=0.0)
+    config = config or ReadConfig()
+    phases = dict(
+        open_and_header_s=0.0,
+        raw_read_s=0.0,
+        verify_s=0.0,
+        mlx_convert_s=0.0,
+        tensor_sha256_s=0.0,
+        read_verify_wall_s=0.0,
+    )
     try:
-        with open(path, "rb", buffering=0) as f:
+        with open(path, "rb", buffering=0) as f, reader_pool(config) as pool:
             _set_nocache(f.fileno())
             prefix = f.read(16)
             if len(prefix) != 16 or prefix[:8] != MAGIC:
@@ -159,7 +168,7 @@ def load(path, identity):
                 raise SnapshotIntegrityError("truncated snapshot or trailing bytes")
             phases["open_and_header_s"] = time.perf_counter() - t0
             arrays = {}
-            payload = hashlib.sha256()
+            payload = hashlib.sha256() if verify else None
             end = HEADER_SIZE
             for item in header["tensors"]:
                 pos, size = item["byte_offset"], item["byte_length"]
@@ -173,32 +182,39 @@ def load(path, identity):
                     or item["name"] in arrays
                 ):
                     raise SnapshotIntegrityError("invalid tensor manifest")
+                try:
+                    raw, timings = read_slab(
+                        f.fileno(),
+                        pos,
+                        size,
+                        config,
+                        pool,
+                        payload=payload,
+                        expected=item["sha256"],
+                    )
+                except (EOFError, ValueError) as e:
+                    raise SnapshotIntegrityError(f"{e}: {item['name']}") from e
+                for key, value in timings.items():
+                    phases[key] += value
                 phase_start = time.perf_counter()
-                f.seek(pos)
-                raw = bytearray(size)
-                view = memoryview(raw)
-                done = 0
-                while done < size:
-                    n = f.readinto(view[done:])
-                    if not n:
-                        raise SnapshotIntegrityError("truncated tensor")
-                    done += n
-                phases["raw_read_s"] += time.perf_counter() - phase_start
-                phase_start = time.perf_counter()
-                if hashlib.sha256(raw).hexdigest() != item["sha256"]:
-                    raise SnapshotIntegrityError(f"corrupted tensor {item['name']}")
-                payload.update(raw)
-                phases["verify_s"] += time.perf_counter() - phase_start
-                phase_start = time.perf_counter()
-                a = mx.array(np.frombuffer(raw, dtype=npdtype).reshape(item["shape"]))
+                # DLPack owns the NumPy view and anonymous mapping for the MLX
+                # array's lifetime. No explicit close while it is exported.
+                np_array = np.frombuffer(
+                    raw, dtype=npdtype, count=size // np.dtype(npdtype).itemsize
+                )
+                a = (
+                    mx.asarray(np_array.reshape(item["shape"]), copy=False)
+                    if size
+                    else mx.array(np_array.reshape(item["shape"]))
+                )
                 if dtype == mx.bfloat16:
                     a = a.view(mx.bfloat16)
                 mx.eval(a)
                 phases["mlx_convert_s"] += time.perf_counter() - phase_start
                 arrays[item["name"]] = a
                 end = pos + size
-                del view, raw
-            if payload.hexdigest() != header["payload_sha256"]:
+                del np_array, raw
+            if payload is not None and payload.hexdigest() != header["payload_sha256"]:
                 raise SnapshotIntegrityError("payload SHA-256 mismatch")
         cache = []
         for i, visit in enumerate(header["visits"]):
@@ -229,9 +245,18 @@ def load(path, identity):
         stats = _stats(header, time.perf_counter() - t0)
         phases["total_load_s"] = stats["seconds"]
         payload_bytes = sum(item["byte_length"] for item in header["tensors"])
-        stats.update(phases=phases, payload_bytes=payload_bytes)
+        stats.update(
+            phases=phases,
+            payload_bytes=payload_bytes,
+            verified=verify,
+            read_config={"threads": config.threads, "chunk_bytes": config.chunk_bytes},
+            conversion_mode="dlpack_zero_copy",
+        )
+        stats["phase_bytes"] = {key: payload_bytes for key in phases}
+        stats["phase_bytes"]["open_and_header_s"] = length + 16
+        stats["phase_bytes"]["total_load_s"] = header["file_size"]
         stats["phase_gbps"] = {
-            key: payload_bytes / seconds / 1e9 if seconds else None
+            key: stats["phase_bytes"][key] / seconds / 1e9 if seconds else None
             for key, seconds in phases.items()
         }
         return cache, arrays["pending_token"], stats

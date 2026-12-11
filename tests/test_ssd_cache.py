@@ -1,5 +1,6 @@
 """Complete 48-visit state, exact continuation, and rejection gates."""
 
+import gc
 import json
 import struct
 import tempfile
@@ -10,6 +11,7 @@ import mlx.core as mx
 from mlx_vlm.models.cache import ArraysCache, CacheList
 
 from inkling_kv import GlobalKVCache, GlobalQuantizedKVCache, SlidingRingKVCache
+from inkling_kv.slab_io import ReadConfig
 from inkling_kv.ssd_cache import SnapshotIntegrityError, SnapshotMismatchError, load, save
 
 
@@ -65,6 +67,47 @@ class SSDCacheTests(unittest.TestCase):
                         else:
                             self.assertTrue(mx.array_equal(av, bv).item())
 
+    def test_reader_configs_and_unverified_exactness(self):
+        cache = self.make_cache(None)
+        # Non-page-aligned and odd-length slab, including a zero-sized tensor.
+        cache[0].caches[1].cache[0] = mx.arange(16387).astype(mx.uint8)
+        cache[0].caches[1].cache[1] = mx.array([], dtype=mx.float32)
+        original = save(self.path, cache, mx.array([42]), self.identity)
+        for threads, chunk in ((1, 16384), (2, 32768), (4, 1048576), (8, 4194304)):
+            for verify in (True, False):
+                with self.subTest(threads=threads, chunk=chunk, verify=verify):
+                    restored, last, stats = load(
+                        self.path,
+                        self.identity,
+                        verify=verify,
+                        config=ReadConfig(threads, chunk),
+                    )
+                    second = save(self.path.with_suffix(".exact"), restored, last, self.identity)
+                    self.assertEqual(original["payload_sha256"], second["payload_sha256"])
+                    self.assertEqual(stats["verified"], verify)
+                    self.assertGreaterEqual(stats["phases"]["raw_read_s"], 0)
+                    if not verify:
+                        self.assertEqual(stats["phases"]["verify_s"], 0)
+        for args in ((0, 16384), (1, 1), (1, 16385)):
+            with self.assertRaises(ValueError):
+                ReadConfig(*args)
+
+    def test_shared_storage_lifetime_and_gpu_use(self):
+        cache = self.make_cache(None)
+        expected = mx.array(cache[5].caches[0].keys)
+        save(self.path, cache, mx.array([42]), self.identity)
+        restored, _, _ = load(self.path, self.identity)
+        gc.collect()
+        # Use externally owned slabs in new GPU arithmetic after load locals die.
+        actual = restored[5].caches[0].keys
+        self.assertTrue(mx.array_equal(actual + 1, expected + 1).item())
+        restored[5].caches[0].update_and_fetch(
+            mx.ones((1, 1, 1, 64), mx.bfloat16), mx.ones((1, 1, 1, 64), mx.bfloat16)
+        )
+        gc.collect()
+        self.assertTrue(mx.array_equal(actual[..., :13, :], expected[..., :13, :]).item())
+        self.assertTrue(mx.array_equal(actual[..., 13:14, :], mx.ones((1, 1, 1, 64))).item())
+
     def test_fresh_adapter_load_without_prefill(self):
         from bench.adapters import InklingKVAdapter
 
@@ -95,6 +138,27 @@ class SSDCacheTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(SnapshotMismatchError, key):
                 load(self.path, {**self.identity, key: "wrong"})
 
+    def test_payload_checksum_and_manifest_validation(self):
+        save(self.path, self.make_cache(None), mx.array([42]), self.identity)
+        with open(self.path, "r+b") as f:
+            f.seek(8)
+            header = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
+            header["payload_sha256"] = "0" * 64
+            encoded = json.dumps(header, sort_keys=True).encode()
+            f.seek(8)
+            f.write(struct.pack("<Q", len(encoded)) + encoded)
+        with self.assertRaisesRegex(SnapshotIntegrityError, "payload SHA-256"):
+            load(self.path, self.identity)
+        load(self.path, self.identity, verify=False)
+        header["tensors"][0]["byte_length"] += 1
+        with open(self.path, "r+b") as f:
+            encoded = json.dumps(header, sort_keys=True).encode()
+            f.seek(8)
+            f.write(struct.pack("<Q", len(encoded)) + encoded)
+        for verify in (True, False):
+            with self.assertRaisesRegex(SnapshotIntegrityError, "manifest"):
+                load(self.path, self.identity, verify=verify)
+
     def test_corruption_and_truncation(self):
         save(self.path, self.make_cache(None), mx.array([42]), self.identity)
         with open(self.path, "r+b") as f:
@@ -105,12 +169,15 @@ class SSDCacheTests(unittest.TestCase):
             value = f.read(1)
             f.seek(-1, 1)
             f.write(bytes([value[0] ^ 1]))
+        load(self.path, self.identity, verify=False)
         with self.assertRaisesRegex(SnapshotIntegrityError, "corrupted tensor"):
             load(self.path, self.identity)
         with open(self.path, "r+b") as f:
             f.truncate(header["file_size"] - 1)
         with self.assertRaisesRegex(SnapshotIntegrityError, "truncated"):
             load(self.path, self.identity)
+        with self.assertRaisesRegex(SnapshotIntegrityError, "truncated"):
+            load(self.path, self.identity, verify=False)
         with open(self.path, "r+b") as f:
             f.truncate(100)
         with self.assertRaises(SnapshotIntegrityError):

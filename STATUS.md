@@ -1,6 +1,6 @@
 # STATUS: inkling-1m-kv
 
-**Current phase:** Phase 3A SSD persistence and six cold roundtrips complete (2026-12-11). Fused attention / 256K remain follow-up work.
+**Current phase:** Phase 3A.2 SSD I/O optimization and 12 cold reloads complete (2026-12-11). Fused attention / 256K remain follow-up work.
 
 ## Machine
 - Apple M5 Pro, 48 GB unified memory, macOS 27.2.1 arm64
@@ -168,3 +168,93 @@ payload and truncated-file rejection. Ruff format/check and ty pass.
 Reproduce: `uv run python -m bench.run --engine inkling-kv --ssd-roundtrip
 --contexts 4096,32768,131072 --decode-tokens 256 --mask-budget-gb 1.5`;
 repeat with `--kv-bits 8`. Each process acquires the shared GPU lock.
+
+## Phase 3A.2: SSD load-path optimization (2026-12-11)
+
+Profiled the unchanged reader first in commit `6415fc0`. The baseline showed
+SHA-256, rather than disk bandwidth, dominated: two serial passes consumed
+2.799 s of BF16's 3.523 s and 1.515 s of 8-bit's 1.966 s at 128K.
+Generic `slab_io.py` now reads directly into page-aligned anonymous buffers with
+configurable positional preadv workers. Payload hashing and a separate tensor
+hash worker overlap the reads. NumPy -> MLX uses supported no-copy DLPack;
+the slab becomes tensor backing storage, with ownership retained by DLPack.
+Both v1 SHA checks and v1 snapshot compatibility are preserved. Verification
+remains enabled by default; trust-local mode skips byte hashes explicitly.
+
+| KV | target | Phase 3A load s | verified load s | GB/s | verified TTFT s | unverified load s | GB/s | unverified TTFT s |
+|---|---|---|---|---|---|---|---|---|
+| BF16 | 4K | 0.329 | 0.200 | 1.70 | 0.278 | 0.085 | 3.97 | 0.164 |
+| BF16 | 32K | 1.049 | 0.488 | 2.62 | 0.599 | 0.158 | 8.07 | 0.275 |
+| BF16 | 128K | 3.593 | 1.512 | 2.98 | 1.938 | 0.388 | 11.61 | 0.772 |
+| 8-bit | 4K | 0.267 | 0.173 | 1.51 | 0.307 | 0.081 | 3.25 | 0.159 |
+| 8-bit | 32K | 0.652 | 0.347 | 2.20 | 0.442 | 0.122 | 6.23 | 0.217 |
+| 8-bit | 128K | 1.969 | 0.874 | 2.83 | 1.138 | 0.320 | 7.73 | 0.583 |
+
+128K exact wall-time attribution, milliseconds (optimized read and hash phases
+overlap; do not add their values):
+
+| KV / path | open/header | raw read | verify | MLX convert | total |
+|---|---|---|---|---|---|
+| BF16 baseline | 2.785 | 457.056 | 2799.232 | 262.229 | 3522.968 |
+| BF16 verified | 0.648 | 425.223 | 1372.356 | 5.404 | 1512.301 |
+| BF16 unverified | 2.805 | 377.254 | 0.000 | 4.199 | 387.587 |
+| 8-bit baseline | 2.832 | 299.037 | 1514.710 | 147.982 | 1966.312 |
+| 8-bit verified | 0.689 | 251.235 | 753.794 | 5.401 | 874.372 |
+| 8-bit unverified | 0.812 | 310.912 | 0.000 | 4.629 | 319.988 |
+
+Why this worked (five lines):
+
+1. Aligned preadv avoids zero-filling/copy staging: BF16 read 457.056 -> 425.223 ms; 8-bit 299.037 -> 251.235 ms.
+2. Two SHA-256 passes run concurrently: BF16 verify 2799.232 -> 1372.356 ms; 8-bit 1514.710 -> 753.794 ms.
+3. Hashing overlaps reads: combined read/hash BF16 3256.287 -> 1503.759 ms; 8-bit 1813.747 -> 865.810 ms.
+4. Shared DLPack removes NumPy -> MLX copies: BF16 262.229 -> 5.404 ms; 8-bit 147.982 -> 5.401 ms.
+5. Trust-local mode removes the remaining SHA barrier: BF16 total 387.587 ms (11.61 GB/s); 8-bit 319.988 ms (7.73 GB/s).
+
+The 16-setting sweep used two complete F_NOCACHE reads per setting for each
+128K dtype. BF16 best/default **4 threads x 4 MiB: 11.41 GB/s**; single-reader
+settings averaged 7.25–9.35 GB/s. 8-bit best **8 x 1 MiB: 10.11 GB/s**, versus
+**9.95 GB/s** at 4 x 4 MiB (1.6% difference). Retained configurable **4 x 4 MiB**
+defaults. More readers/larger chunks did not consistently help. The final
+unverified 8-bit reload reached only 7.73 GB/s, below its raw sweep; individual
+cold timings vary, so the complete samples are retained rather than replacing
+that run with the best sweep sample.
+
+BF16 verified missed the <1.5 s target by 12 ms; 8-bit verified met sub-second.
+Against the instrumented baseline, verified 128K loads improve 2.33x BF16 and
+2.25x 8-bit; trust-local loads improve 9.09x and 6.15x. Reload TTFT includes
+first new decode, so the load gain does not remove first-decode overhead.
+
+| KV | target | verify | file GiB | reload tok/s | prefill / reload TTFT | Metal peak GiB | RSS GiB | process peak RSS GiB | reload swapouts |
+|---|---|---|---|---|---|---|---|---|---|
+| BF16 | 4K | True | 0.316 | 30.72 | 17.5x | 16.643 | 16.525 | 16.841 | 0 |
+| BF16 | 4K | False | 0.316 | 30.80 | 29.7x | 16.643 | 16.525 | 16.841 | 0 |
+| BF16 | 32K | True | 1.191 | 26.78 | 78.5x | 17.575 | 16.535 | 17.862 | 0 |
+| BF16 | 32K | False | 1.191 | 26.80 | 171.1x | 17.575 | 16.535 | 17.862 | 0 |
+| BF16 | 128K | True | 4.191 | 17.03 | 163.9x | 20.957 | 16.641 | 20.922 | 0 |
+| BF16 | 128K | False | 4.191 | 17.09 | 411.4x | 20.953 | 16.641 | 20.922 | 0 |
+| 8-bit | 4K | True | 0.244 | 30.39 | 16.7x | 16.562 | 16.178 | 16.639 | 0 |
+| 8-bit | 4K | False | 0.244 | 30.51 | 32.2x | 16.562 | 16.182 | 16.639 | 0 |
+| 8-bit | 32K | True | 0.709 | 27.72 | 117.1x | 17.080 | 16.213 | 16.923 | 0 |
+| 8-bit | 32K | False | 0.709 | 27.76 | 238.2x | 17.080 | 16.214 | 16.923 | 0 |
+| 8-bit | 128K | True | 2.302 | 19.54 | 360.6x | 18.835 | 16.407 | 18.709 | 0 |
+| 8-bit | 128K | False | 2.302 | 19.50 | 703.6x | 18.835 | 16.408 | 18.710 | 0 |
+
+All 12 timed reloads: independent byte-exact reconstruction audit, 256/256
+warm token identity, 4/4 needle recall and zero reload swapouts. One prefill and
+snapshot per case serve both modes. Audits use a separate cold restoration and
+re-save after timed decode, excluding audit I/O/hash work from timing/telemetry.
+Metal and RSS account for shared buffers differently; read both counters.
+Full phase/byte/rate data, tokens, hashes, telemetry, configs, source hashes,
+Phase 3A comparison and all sweep samples are in
+`results/phase3_ssd_io_opt.json` (Git LFS). Baseline phase rates were
+payload-normalized; optimized header throughput uses actual header bytes.
+
+Validation: 12 unittest methods; format, Ruff and ty pass. Tests cover both
+dtypes, verification modes/configurations, corruption at tensor/payload level,
+malformed manifests, short reads, odd/empty tails, truncation and DLPack GPU
+lifetime/update behavior. No golden or quality tolerances were weakened.
+
+Reproduce: `uv run python -m bench.run --engine inkling-kv --ssd-roundtrip
+--contexts 4096,32768,131072 --decode-tokens 256 --mask-budget-gb 1.5 --ssd-sweep`;
+repeat with `--kv-bits 8`. Optional `--ssd-read-threads 4
+--ssd-read-chunk-mib 4` selects the measured defaults. GPU lock remains mandatory.

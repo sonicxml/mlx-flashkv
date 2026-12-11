@@ -404,14 +404,14 @@ class InklingKVAdapter(MlxAdapter):
 
         return save(path, self.cache, self._last, self._snapshot_identity())
 
-    def load_kv(self, path, *, prompt_sha256=None):
+    def load_kv(self, path, *, prompt_sha256=None, verify=True, config=None):
         from inkling_kv.ssd_cache import SnapshotMismatchError, load
 
         if prompt_sha256 is not None:
             self._prompt_sha256 = prompt_sha256
         if not hasattr(self, "_prompt_sha256"):
             raise SnapshotMismatchError("fresh-session load requires expected prompt_sha256")
-        cache, last, stats = load(path, self._snapshot_identity())
+        cache, last, stats = load(path, self._snapshot_identity(), verify=verify, config=config)
         self.cache, self._last = cache, last
         self._first_token = int(last.item())
         return stats
