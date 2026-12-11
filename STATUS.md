@@ -1,8 +1,8 @@
-# STATUS: inkling-1m-kv
+# Benchmark history
 
-**Current phase:** Phase 3A.2 SSD I/O optimization and 12 cold reloads complete (2026-12-11). Fused attention / 256K remain follow-up work.
+These measurements document the implementation at each stage. See the [README](README.md) for current commands and the [report guide](results/README.md) for revision IDs. Earlier recall scores counted codes anywhere in the generated text. The current grader checks name–code pairs before EOS.
 
-## Machine
+## Benchmark hardware
 - Apple M5 Pro, 48 GB unified memory, macOS 27.2.1 arm64
 - Metal `max_recommended_working_set_size` 37.44 GiB (40.2 GB); `iogpu.wired_limit_mb` = 0 (default)
 
@@ -11,7 +11,7 @@
 - Quantization (same scheme as the official checkpoint): routed experts **NVFP4** (gs16) in layers 0–19 and **MXFP8** (gs32) in layers 20–23; attention, embeddings and LM head **4-bit affine gs64**
 - Real config: 24 physical layers, hidden 2304, 24 Q heads / 8 KV heads, head_dim 128, 128 experts (top-8), sliding window 1024, loop `core_start=6, core_end=18, num_passes=3` → **48 layer visits**
 
-## Engine reality check (important)
+## Reference engine
 - **mlx-lm 0.32.2 has no Inkling 2 support.** `inkling2_loop` isn't a model type there.
 - The working MLX implementation is **mlx-vlm 0.8.4** (`mlx_vlm/models/inkling2/`), now a project dependency. It's also what oMLX uses (its own pinned mlx-vlm 0.8.1).
 - `bench` treats `--engine mlx-lm` as an alias for `MlxAdapter`. That adapter drives the mlx-vlm language model directly with our own chunked prefill and greedy decode loop.
@@ -24,23 +24,14 @@ Files under `mlx_vlm/models/`:
 - `cache.py`: `AttentionSinkKVCache(KVCache)` stores K/V in chronological order plus a zero "sink" row. `Attention.__call__` adds relative-position logits through `banded_additive_mask` (`inkling/language.py`), and global layers apply log-scaling on queries (`log_scaling_n_floor=8192`).
 - KV budget: 8 global visits × 8 KV heads × 128 × 2 (K,V) × 2 B = **32 KB/token in bf16** (32 GB at 1M), or about 17 KB/token at 8-bit.
 
-**Gotchas that shape Phase 2–3:**
+**Storage and attention constraints**
 1. **The attention mask is a dense array.** `banded_additive_mask` builds a full bf16 additive mask of shape `[B, 24 heads, chunk, S]` for every global visit. At 1M context with 2048-token chunks that's about 100 GB; at 128K it's about 12.9 GB. The harness keeps it inside `--mask-budget-gb` (default 6) by shrinking the prefill chunk. The real fix is a fused relative-bias attention kernel that computes the bias in-kernel.
 2. **The global cache grows by concatenation.** When `AttentionSinkKVCache` runs out of room, it concatenates the whole history (steps of 256), so prefill copy traffic is O(N²/chunk) and memory briefly doubles. oMLX instead logs "Reserved prefill capacity for N tokens across 8 caches". Phase 2 should preallocate.
 3. **8-bit KV is only allowed on global visits.** Sliding caches raise `NotImplementedError` in `to_quantized`. `--kv-bits 8` swaps the 8 global visits to `QuantizedKVCache`; at 4K it works with 4/4 recall (experimental).
 4. **The template always emits a thinking block.** Even at `reasoning_effort="none"` ("Thinking effort level: 0"), the model opens `<|content_thinking|>`. The golden set's 64 tokens are all thinking tokens, which still works as a bit-exact gate. The needle grader scans the whole output.
 
-## Harness (`bench/`)
-- `run.py`: `uv run python -m bench.run --engine mlx-lm|omlx --golden [--golden-save] --needle --contexts 4096,32768 --decode-tokens N --kv-bits none|8`. It takes an exclusive **GPU flock** at `~/.cache/inkling-1m-kv/gpu.lock`, writes JSONL to `results/raw/` (gitignored) and prints a markdown table.
-- `adapters.py`: `EngineAdapter` with `MlxAdapter` and `OmlxAdapter`. `OmlxAdapter` starts `omlx serve --no-cache`, runs one warm request, measures streaming TTFT, then kills the process group. It restores `~/.omlx/settings.json`, because `omlx serve` saves CLI flags into it.
-- `telemetry.py`: Metal peak/active/cache memory, RSS, `vm_stat` deltas (compressions, swapouts, compressor), `kern.memorystatus_level`, `iogpu.wired_limit_mb`, git SHA, package versions.
-- `io_utils.py`: `F_NOCACHE` (fcntl 48) uncached read/write and SHA-256 token and tensor hashing, ready for Phase 3.
-- `needles.py`: deterministic synthetic haystack with 4 needles at depths 20/40/60/80%, sized by real token count, plus a grader (recall and false positives).
-- `golden_prompts.json` and `golden_baseline.json`: 10 prompts (code, math, reasoning, recall), greedy, 64 tokens. **The gate passes 10/10 token-identical across separate processes** (checked 3 times).
-- Tooling: `uv`, `ruff` (lint + format) and `ty` are configured in `pyproject.toml`; all three pass cleanly on `bench/`.
-
 ## Phase 1 baseline (2026-12-11, harness commit 17a25f0, greedy, 256 decode tokens, bf16 KV)
-| engine | prompt tok | TTFT s | prefill tok/s | decode tok/s | needle recall | Metal peak GB | RSS GB | swapouts | compressions |
+| engine | prompt tok | TTFT s | prefill tok/s | decode tok/s | needle recall | Metal peak GiB | RSS GiB | swapouts | compressions |
 |---|---|---|---|---|---|---|---|---|---|
 | mlx (mlx-vlm 0.8.4, our loop) | 4,028 | 5.53 | 728 | 31.0 | 4/4 | 23.9 | 16.3 | 0 | 37.5K |
 | mlx (mlx-vlm 0.8.4, our loop) | 32,707 | 53.50 | 611 | 25.8 | 4/4 | 29.1 | 16.2 | 0 | 235K |
@@ -55,7 +46,7 @@ Files under `mlx_vlm/models/`:
 ### Measurement lessons (already fixed in the harness)
 1. **Wired limit.** Without `mx.set_wired_limit(max_recommended)`, macOS compressed and swapped GPU buffers during the run: 5.2 GB swapped out at 32K, 15.5M compressions, prefill 385 tok/s. With the limit: 0 swapouts and 611 tok/s. The telemetry caught this exactly as SPEC intended.
 2. **Buffer cache after prefill.** MLX keeps 10–18 GB of freed prefill buffers in its cache at 32K. With the wired limit set, that made **decode collapse to 3.5–4.2 tok/s**. One `mx.clear_cache()` after prefill restores 24–27 tok/s.
-3. **oMLX saves CLI flags.** `omlx serve --no-cache` writes `cache.enabled=false` into `~/.omlx/settings.json`. The values were restored by hand once and the adapter now restores them automatically.
+3. **oMLX saves CLI flags.** `omlx serve --no-cache` writes `cache.enabled=false` into `~/.omlx/settings.json`. The adapter restores the prior settings when it closes.
 
 ## Phase 2: split KV measurements (2026-12-11)
 
@@ -111,12 +102,12 @@ not a controlled ablation. Persistent sliding KV is 0.156 GiB; the JSON records
 both global allocations and full telemetry/config for every completed case.
 
 Measured records and source hashes are committed in
-`results/phase2_measurements.json`; original JSONL remains in gitignored
+`results/phase2_measurements.json`; the harness writes local JSONL to gitignored
 `results/raw/`. Headers intentionally retain the pre-commit base SHA and dirty
 flag. Reproduce using `uv run python -m bench.run --engine inkling-kv --needle
 --contexts 4096,32768 --decode-tokens 256`, then `--contexts 131072
---mask-budget-gb 1.5`; repeat with `--kv-bits 8`. Golden: add `--golden`.
-Storage tests: `uv run python -m unittest discover -s tests` (take GPU lock first).
+--mask-budget-gb 1.5`; repeat with `--kv-bits 8`. For BF16, add `--golden`.
+Run `uv run python -m bench.verify fast` for storage tests.
 
 ## Phase 3A: cold SSD roundtrips (2026-12-11)
 
@@ -171,7 +162,7 @@ repeat with `--kv-bits 8`. Each process acquires the shared GPU lock.
 
 ## Phase 3A.2: SSD load-path optimization (2026-12-11)
 
-Profiled the unchanged reader first in commit `6415fc0`. The baseline showed
+The first profile used the instrumented reader at `995acdd`. The baseline showed
 SHA-256, rather than disk bandwidth, dominated: two serial passes consumed
 2.799 s of BF16's 3.523 s and 1.515 s of 8-bit's 1.966 s at 128K.
 Generic `slab_io.py` now reads directly into page-aligned anonymous buffers with
@@ -202,7 +193,7 @@ overlap; do not add their values):
 | 8-bit verified | 0.689 | 251.235 | 753.794 | 5.401 | 874.372 |
 | 8-bit unverified | 0.812 | 310.912 | 0.000 | 4.629 | 319.988 |
 
-Why this worked (five lines):
+### Load time breakdown
 
 1. Aligned preadv avoids zero-filling/copy staging: BF16 read 457.056 -> 425.223 ms; 8-bit 299.037 -> 251.235 ms.
 2. Two SHA-256 passes run concurrently: BF16 verify 2799.232 -> 1372.356 ms; 8-bit 1514.710 -> 753.794 ms.

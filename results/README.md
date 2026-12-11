@@ -1,0 +1,30 @@
+# Reading the benchmark reports
+
+Git LFS stores the JSON files. Run `git lfs pull` if a file contains a pointer instead of measurements. Local JSONL and scratch reports in `raw/` are ignored.
+
+| Report | What it measures |
+| --- | --- |
+| [Split KV](phase2_measurements.json) | Prefill, decode and memory counters for BF16 and 8-bit global KV |
+| [Initial snapshots](phase3_ssd_measurements.json) | Cold save and restore before the slab reader |
+| [Parallel reader](phase3_ssd_io_opt.json) | Verified and unverified cold loads through 128K, with the thread and chunk sweep |
+| [Cleanup smoke test](review_smoke.json) | 4K continuation and synthetic read layouts |
+| [First comparison](verification_ab.json) | Inconclusive due to variation in fixed-length BF16 decode |
+| [Repeat comparison](verification_final.json) | Three valid pairs with both stopping policies and synthetic 128K reads |
+| [Integration](verification_integration.json) | BF16 golden results and both 4K snapshot formats with a forced stop |
+
+The reports retain the original source hashes, revision IDs, timings, output tokens and dirty flags. Local hostnames, model cache paths and output paths have been removed. Hardware and software versions remain for reproducibility.
+
+## Revision guide
+
+The commit IDs in the reports predate the history cleanup. These are the corresponding revisions in the current history. A recorded SHA identifies the checked-out base at measurement time. For runs with uncommitted changes, consult the source hashes where available.
+
+| Recorded ID | Current ID | Role |
+| --- | --- | --- |
+| `5457ba2` | `d9871af` | Split cache baseline |
+| `6415fc0` | `995acdd` | Instrumented snapshot reader |
+| `b760ab5` | `74bbe98` | Cleanup smoke test |
+| `585a12e` | `49a48b2` | Comparison baseline |
+| `47d54cc` | `7776778` | First comparison candidate |
+| `1f20174` | `d234291` | Repeat comparison and integration candidate |
+
+The earliest benchmark and golden records refer to development revisions from before the standalone repository. Their original IDs remain as provenance. The pinned model revision is a Hugging Face identifier and is independent of Git history in this repository.

@@ -1,19 +1,25 @@
-# SPEC: inkling-1m-kv
+# Design goals
 
-## Goal
-Run Inkling 2 Mini (26.4B MoE; 48 layer passes: 40 sliding-window with 1,024-token window + 8 global-KV) at up to 1M-token context on Apple silicon, persisting the 8-bit global KV cache (17 KiB/token with 64-element groups) to SSD so sessions reload in seconds instead of re-prefilling.
+The project explores whether Inkling 2 Mini can resume a million-token session from SSD on Apple silicon. [Published measurements](STATUS.md) currently extend through 128K. The million-token budget below is an estimate.
 
-## Memory budget
-- ~17 GB weights
-- ~17.4 GB 8-bit global KV at 1M tokens
-- ~0.2 GB sliding-window state
-- Total ≈ 34 GB
+## Memory model
 
-## Harness & verification bar
-- **Pluggable adapter interface:** Thin `EngineAdapter` (`prefill`, `save_kv`, `load_kv`, `decode`, `reset`) shared across `mlx-lm`, `oMLX`, and our custom Phase 2–3 engine, logging `prefill_s`, `kv_save_s`, `kv_load_s`, `ttft_s`, and steady-state `decode_tok_s` (skipping token 0).
-- **Honest cold-SSD reload:** Measure cold-disk reload using uncached reads (`F_NOCACHE`) so macOS page cache doesn't fake SSD bandwidth, and report end-to-end TTFT after reload (load + first decode token) so lazy `mmap` page faults are counted.
-- **Two separate correctness gates:**
-  1. *Bit-exact / token-identical gate:* Same-dtype layout refactors, chunked prefill, and SSD save/reload must match exact greedy token IDs (plus byte-exact KV tensor hashes on save/reload).
-  2. *Quality / recall gate:* Multi-needle-in-a-haystack and code Q&A accuracy at 32K / 128K / 256K / 512K / 1M to catch degradation from 8-bit KV quantization or long-context bugs.
-- **Unified-memory telemetry:** Log MLX Metal peak memory alongside process RSS, `vm_stat` compressor/swap-out deltas, and `iogpu.wired_limit_mb` on every run so silent memory compression is visible.
-- **Reproducibility:** Every JSONL result logs git SHA, machine/GPU info, context length, KV dtype, and full config.
+The model has 24 physical layers and 48 visits. Each visit retains independent attention and short-convolution state. Forty visits use 1,024-row sliding windows. Eight retain the entire sequence.
+
+For a single token, the eight global visits store `8 × 8 KV heads × 128 dimensions × 2` scalars. BF16 uses 32 KiB per token. With 8-bit values, every 64 scalars also need a BF16 scale and bias, for a total of 17 KiB per token.
+
+| Persistent allocation | Estimated size at 1,000,000 tokens |
+| --- | ---: |
+| Pinned model weights | 17.3 GB |
+| 8-bit global KV | 17.4 GB |
+| BF16 sliding rings | 0.17 GB |
+
+These estimates exclude transient activations, attention masks, convolution state, allocator overhead and the operating system. Dense relative-position masks remain a scaling limit.
+
+## Correctness and measurement
+
+- Preserve chronology across ring wraps and independent state across repeated layer visits. Reject global capacity overflow.
+- Verify snapshot identity and layout before allocating tensor storage. Compare restored bytes and greedy token IDs with a reference in the same precision. See the [v1 format](inkling_kv/SSD_FORMAT.md).
+- Measure time to the first newly computed token after a cold SSD load. Report verification cost separately from model prefill and steady-state decode.
+- Check retrieval quality separately from token identity. Longer-context retrieval, code question answering and fused attention remain future work.
+- Record hardware class, package versions, model revision, benchmark settings, RSS, Metal peak and system-wide VM deltas. Keep hostnames and local paths out of published results.
