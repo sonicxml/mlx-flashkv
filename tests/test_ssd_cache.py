@@ -12,10 +12,77 @@ from mlx_vlm.models.cache import ArraysCache, CacheList
 
 from inkling_kv import GlobalKVCache, GlobalQuantizedKVCache, SlidingRingKVCache
 from inkling_kv.slab_io import ReadConfig
-from inkling_kv.ssd_cache import SnapshotIntegrityError, SnapshotMismatchError, load, save
+from inkling_kv.ssd_cache import (
+    SnapshotError,
+    SnapshotIntegrityError,
+    SnapshotMismatchError,
+    load,
+    save,
+)
 
 
 class SSDCacheTests(unittest.TestCase):
+    def test_invalid_metadata_even_without_hashing(self):
+        save(self.path, self.make_cache(None), mx.array([42]), self.identity)
+        with self.path.open("r+b") as f:
+            f.seek(8)
+            original = f.read(struct.unpack("<Q", f.read(8))[0])
+            for mutate in (
+                lambda h: h["visits"].pop(),
+                lambda h: h["visits"][0].update(offset=14),
+                lambda h: h["visits"][5].update(capacity=1),
+                lambda h: h["visits"][0].update(conv=[True] * 3),
+                lambda h: h["tensors"][1].update(shape=[1, 1, 4, 128]),
+                lambda h: h["tensors"][1].update(dtype="int16"),
+                lambda h: h["tensors"][1].update(byte_offset=1048576),
+                lambda h: h["tensors"][1].update(byte_offset=h["file_size"] + 16384),
+                lambda h: h["tensors"][1].update(shape=[-1, -1, 8, 64]),
+                lambda h: h["tensors"][0].update(shape=[1, 1]),
+                lambda h: h.pop("kv_bits"),
+                lambda h: h["tensors"].pop(),
+            ):
+                header = json.loads(original)
+                mutate(header)
+                encoded = json.dumps(header).encode()
+                f.seek(8)
+                f.write(struct.pack("<Q", len(encoded)) + encoded)
+                f.flush()
+                with (
+                    self.subTest(line=mutate.__code__.co_firstlineno),
+                    self.assertRaises(SnapshotError),
+                ):
+                    load(self.path, self.identity, verify=False)
+
+    def test_atomic_save_does_not_touch_other_writers(self):
+        from unittest.mock import patch
+
+        self.path.write_bytes(b"previous")
+        sibling = self.path.with_name(self.path.name + ".tmp")
+        sibling.write_bytes(b"another writer")
+        for target in (
+            "inkling_kv.ssd_cache._set_nocache",
+            "inkling_kv.ssd_cache._write",
+            "os.replace",
+        ):
+            with patch(target, side_effect=OSError("failure")), self.assertRaises(OSError):
+                save(self.path, self.make_cache(None), mx.array([42]), self.identity)
+            self.assertEqual(self.path.read_bytes(), b"previous")
+            self.assertEqual(sibling.read_bytes(), b"another writer")
+            self.assertEqual(set(self.path.parent.iterdir()), {self.path, sibling})
+
+    def test_invalid_prefix_version_and_trailer(self):
+        save(self.path, self.make_cache(None), mx.array([42]), self.identity)
+        original = self.path.read_bytes()
+        for invalid in (
+            b"badmagic" + original[8:],
+            original[:8] + struct.pack("<Q", 2**32),
+            original + b"extra",
+            original.replace(b'"version": 1', b'"version": 2'),
+        ):
+            self.path.write_bytes(invalid)
+            with self.assertRaises(SnapshotError):
+                load(self.path, self.identity)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -71,7 +138,7 @@ class SSDCacheTests(unittest.TestCase):
         cache = self.make_cache(None)
         # Non-page-aligned and odd-length slab, including a zero-sized tensor.
         cache[0].caches[1].cache[0] = mx.arange(16387).astype(mx.uint8)
-        cache[0].caches[1].cache[1] = mx.array([], dtype=mx.float32)
+        cache[0].caches[1].cache[1] = mx.zeros((1, 0, 2), dtype=mx.float32)
         original = save(self.path, cache, mx.array([42]), self.identity)
         for threads, chunk in ((1, 16384), (2, 32768), (4, 1048576), (8, 4194304)):
             for verify in (True, False):

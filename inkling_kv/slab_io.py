@@ -5,7 +5,7 @@ import hashlib
 import mmap
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -131,7 +131,7 @@ def read_slab(
 
 
 @contextlib.contextmanager
-def reader_pool(config: ReadConfig) -> Iterator[tuple[ThreadPoolExecutor, ThreadPoolExecutor]]:
+def reader_pool(config: ReadConfig) -> Generator[tuple[ThreadPoolExecutor, ThreadPoolExecutor]]:
     # A separate hasher can consume the first completed chunk immediately,
     # instead of sitting behind the rest of the slab's queued read tasks.
     with (

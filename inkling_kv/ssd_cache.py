@@ -7,8 +7,11 @@ F_NOCACHE is mandatory on both paths; there is no implicit warm-read fallback.
 
 import hashlib
 import json
+import math
 import os
+import re
 import struct
+import tempfile
 import time
 from pathlib import Path
 
@@ -44,7 +47,7 @@ def _bytes(a):
     mx.eval(a)
     if a.dtype == mx.bfloat16:
         a = a.view(mx.uint16)
-    return memoryview(np.ascontiguousarray(np.array(a, copy=False))).cast("B")
+    return memoryview(np.ascontiguousarray(np.array(a, copy=False)).reshape(-1)).cast("B")
 
 
 def _write(f, data):
@@ -86,9 +89,12 @@ def save(path, cache, last, identity):
     payload = hashlib.sha256()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".tmp")
+    temp = None
     try:
-        with open(temp, "w+b", buffering=0) as f:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=path.name + ".", suffix=".tmp", buffering=0, delete=False
+        ) as f:
+            temp = Path(f.name)
             _set_nocache(f.fileno())
             f.seek(HEADER_SIZE)
             for name, a in arrays.items():
@@ -109,6 +115,7 @@ def save(path, cache, last, identity):
                 payload.update(raw)
                 del raw
             header.update(tensors=manifest, payload_sha256=payload.hexdigest(), file_size=f.tell())
+            _validate_manifest(header)
             encoded = json.dumps(header, sort_keys=True).encode()
             if len(encoded) + 16 > HEADER_SIZE:
                 raise SnapshotError("snapshot header exceeds reserved region")
@@ -120,7 +127,8 @@ def save(path, cache, last, identity):
             fcntl.fcntl(f.fileno(), F_FULLFSYNC)
         os.replace(temp, path)
     finally:
-        temp.unlink(missing_ok=True)
+        if temp is not None:
+            temp.unlink(missing_ok=True)
     return _stats(header, time.perf_counter() - t0)
 
 
@@ -133,6 +141,123 @@ def _stats(header, seconds):
         "payload_sha256": header["payload_sha256"],
         "io_mode": "cold_f_nocache",
     }
+
+
+_FLOATS = {"float16", "float32", "bfloat16"}
+_DTYPES = _FLOATS | {
+    "bool",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "complex64",
+}
+
+
+def _integer(n, minimum=0) -> bool:
+    return type(n) is int and minimum <= n <= 2**63 - 1
+
+
+def _validate_manifest(header: dict) -> None:
+    """Check every extent and cache relationship before allocating a slab."""
+    end = HEADER_SIZE
+    tensors = {}
+    for item in header["tensors"]:
+        pos, size = item["byte_offset"], item["byte_length"]
+        shape, dtype, name = item["shape"], item["dtype"], item["name"]
+        if (
+            dtype not in _DTYPES
+            or not isinstance(shape, list)
+            or not all(_integer(d) and d < 2**31 for d in shape)
+            or not _integer(pos)
+            or not _integer(size)
+            or pos % ALIGN
+            or pos < end
+            or size
+            != math.prod(shape) * np.dtype("uint16" if dtype == "bfloat16" else dtype).itemsize
+            or pos + size > header["file_size"]
+            or name in tensors
+            or not re.fullmatch("[0-9a-f]{64}", item["sha256"])
+        ):
+            raise SnapshotIntegrityError(f"invalid tensor manifest: {name}")
+        tensors[name] = (shape, dtype)
+        end = pos + size
+    if end != header["file_size"] or not re.fullmatch("[0-9a-f]{64}", header["payload_sha256"]):
+        raise SnapshotIntegrityError("invalid payload manifest or trailing bytes")
+    shape, dtype = tensors.pop("pending_token")
+    if shape != [1] or dtype not in {"int32", "uint32", "int64", "uint64"}:
+        raise SnapshotIntegrityError("invalid pending token")
+    visits = header["visits"]
+    if (
+        not _integer(header["offset"], 1)
+        or len(visits) != 48
+        or sum(v["kind"] == "SlidingRingKVCache" for v in visits) != 40
+    ):
+        raise SnapshotIntegrityError("expected 40 sliding and 8 global visits")
+    bits = header["kv_bits"]
+    group = header["kv_group_size"]
+    if bits is not None and (bits != 8 or group not in (32, 64, 128) or type(group) is not int):
+        raise SnapshotIntegrityError("invalid quantization settings")
+    for i, v in enumerate(visits):
+        sliding = v["kind"] == "SlidingRingKVCache"
+        packed = not sliding and bits == 8
+        rows = v["window"] if sliding else v["capacity"]
+        offset = v["offset"]
+        if (
+            not _integer(offset, 1)
+            or offset != header["offset"]
+            or not _integer(rows, 1)
+            or not isinstance(v["conv"], list)
+            or len(v["conv"]) != 4
+            or any(type(p) is not bool for p in v["conv"])
+        ):
+            raise SnapshotIntegrityError(f"invalid visit metadata at {i}")
+        if sliding:
+            if any(type(v[k]) is not int or v[k] != 0 for k in ("end", "written")):
+                raise SnapshotIntegrityError(f"invalid ring position at {i}")
+        elif (
+            rows < offset
+            or v["kind"] != ("GlobalQuantizedKVCache" if packed else "GlobalKVCache")
+            or (
+                not packed
+                and (
+                    not _integer(v["end"])
+                    or not _integer(v["written"])
+                    or v["end"] != offset
+                    or not offset <= v["written"] <= rows
+                )
+            )
+        ):
+            raise SnapshotIntegrityError(f"invalid global state at {i}")
+        shape, dtype = tensors[f"{i}/keys/0"]
+        if (
+            len(shape) != 4
+            or shape[0] != 1
+            or min(shape) <= 0
+            or shape[2] != rows + int(not packed and not sliding)
+            or (dtype != "uint32" if packed else dtype not in _FLOATS)
+        ):
+            raise SnapshotIntegrityError(f"invalid KV layout at {i}")
+        parts = [(shape, dtype)]
+        if packed:
+            dim = shape[-1] * 4
+            scale = tensors[f"{i}/keys/1"][1]
+            if dim % group or scale not in _FLOATS:
+                raise SnapshotIntegrityError(f"invalid quantized KV at {i}")
+            parts.extend([([*shape[:3], dim // group], scale)] * 2)
+        for name in ("keys", "values"):
+            for j, part in enumerate(parts):
+                if tensors.pop(f"{i}/{name}/{j}") != part:
+                    raise SnapshotIntegrityError(f"inconsistent {name} at {i}")
+        for j, present in enumerate(v["conv"]):
+            if present:
+                tensors.pop(f"{i}/conv/{j}")
+    if tensors:
+        raise SnapshotIntegrityError("unexpected tensors in manifest")
 
 
 def load(path, identity, *, verify=True, config=None):
@@ -158,30 +283,32 @@ def load(path, identity, *, verify=True, config=None):
             length = struct.unpack("<Q", prefix[8:])[0]
             if length > HEADER_SIZE - 16:
                 raise SnapshotIntegrityError("invalid header length")
-            header = json.loads(f.read(length))
-            if header["version"] != 1:
+            encoded = f.read(length)
+            if len(encoded) != length:
+                raise SnapshotIntegrityError("truncated header")
+            header = json.loads(encoded)
+            if (
+                not isinstance(header, dict)
+                or not _integer(header["version"])
+                or header["version"] != 1
+            ):
                 raise SnapshotMismatchError("unsupported snapshot version")
             for key, value in identity.items():
-                if header.get(key) != value:
+                if key not in header or header[key] != value:
                     raise SnapshotMismatchError(f"snapshot {key} mismatch")
-            if os.fstat(f.fileno()).st_size != header["file_size"]:
+            if (
+                not _integer(header["file_size"])
+                or os.fstat(f.fileno()).st_size != header["file_size"]
+            ):
                 raise SnapshotIntegrityError("truncated snapshot or trailing bytes")
+            _validate_manifest(header)
             phases["open_and_header_s"] = time.perf_counter() - t0
             arrays = {}
             payload = hashlib.sha256() if verify else None
-            end = HEADER_SIZE
             for item in header["tensors"]:
                 pos, size = item["byte_offset"], item["byte_length"]
                 dtype = getattr(mx, item["dtype"])
                 npdtype = np.uint16 if dtype == mx.bfloat16 else np.dtype(item["dtype"])
-                if (
-                    pos % ALIGN
-                    or pos < end
-                    or size != np.prod(item["shape"]) * np.dtype(npdtype).itemsize
-                    or pos + size > header["file_size"]
-                    or item["name"] in arrays
-                ):
-                    raise SnapshotIntegrityError("invalid tensor manifest")
                 try:
                     raw, timings = read_slab(
                         f.fileno(),
@@ -212,7 +339,6 @@ def load(path, identity, *, verify=True, config=None):
                 mx.eval(a)
                 phases["mlx_convert_s"] += time.perf_counter() - phase_start
                 arrays[item["name"]] = a
-                end = pos + size
                 del np_array, raw
             if payload is not None and payload.hexdigest() != header["payload_sha256"]:
                 raise SnapshotIntegrityError("payload SHA-256 mismatch")
@@ -262,5 +388,13 @@ def load(path, identity, *, verify=True, config=None):
         return cache, arrays["pending_token"], stats
     except SnapshotError:
         raise
-    except (KeyError, TypeError, AttributeError, ValueError, struct.error) as e:
+    except (
+        KeyError,
+        TypeError,
+        AttributeError,
+        ValueError,
+        OverflowError,
+        RecursionError,
+        struct.error,
+    ) as e:
         raise SnapshotIntegrityError(f"malformed snapshot: {e}") from e
