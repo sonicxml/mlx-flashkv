@@ -10,12 +10,42 @@ import mlx.core as mx
 from mlx_vlm.models.cache import AttentionSinkKVCache, QuantizedKVCache
 
 
+def _positive(value: int, name: str) -> None:
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+
+
+def _validate_update(cache, keys: mx.array, values: mx.array, group: int | None = None) -> None:
+    if (
+        keys.ndim != 4
+        or keys.shape != values.shape
+        or keys.shape[0] != 1
+        or min(keys.shape) <= 0
+        or keys.dtype != values.dtype
+    ):
+        raise ValueError("expected matching nonempty [1, heads, tokens, dim] K/V arrays")
+    if group and (
+        keys.shape[-1] % group or keys.dtype not in (mx.float16, mx.bfloat16, mx.float32)
+    ):
+        raise ValueError(f"8-bit KV requires floating inputs and head dim divisible by {group}")
+    if cache.keys is not None:
+        stored = cache.keys[1] if group else cache.keys
+        if (
+            stored.shape[1] != keys.shape[1]
+            or stored.shape[-1] * (group or 1) != keys.shape[-1]
+            or stored.dtype != keys.dtype
+        ):
+            raise ValueError("KV head count, dimension or dtype changed during update")
+
+
 class GlobalKVCache(AttentionSinkKVCache):
     def __init__(self, capacity: int):
         super().__init__()
+        _positive(capacity, "capacity")
         self.capacity = capacity
 
     def update_and_fetch(self, keys, values):
+        _validate_update(self, keys, values)
         stop = self.offset + keys.shape[2]
         if stop > self.capacity:
             raise ValueError(f"global KV capacity {self.capacity} exceeded: {stop}")
@@ -30,13 +60,27 @@ class GlobalKVCache(AttentionSinkKVCache):
         self.offset = self._end = self._written = stop
         return self.keys[..., :stop, :], self.values[..., :stop, :]
 
+    def trim(self, n: int) -> int:
+        removed = super().trim(n)
+        if removed:
+            # Every discarded row may become a sink on a later append.
+            for array in (self.keys, self.values):
+                assert array is not None
+                array[..., self.offset : self._written, :] = 0
+            self._written = self.offset
+        return removed
+
 
 class GlobalQuantizedKVCache(QuantizedKVCache):
     def __init__(self, capacity: int, group_size: int = 64):
+        if group_size not in (32, 64, 128) or type(group_size) is not int:
+            raise ValueError("affine KV group size must be 32, 64 or 128")
         super().__init__(group_size=group_size, bits=8)
+        _positive(capacity, "capacity")
         self.capacity = capacity
 
     def update_and_fetch(self, keys, values):
+        _validate_update(self, keys, values, self.group_size)
         if self.offset + keys.shape[2] > self.capacity:
             raise ValueError("quantized global KV capacity exceeded")
         if self.keys is None:
@@ -56,6 +100,7 @@ class GlobalQuantizedKVCache(QuantizedKVCache):
 
 class SlidingRingKVCache(AttentionSinkKVCache):
     def __init__(self, window: int = 1024):
+        _positive(window, "window")
         super().__init__(window)
         self.window = window
         self._fetched = None
@@ -68,6 +113,7 @@ class SlidingRingKVCache(AttentionSinkKVCache):
         return mx.concatenate([array[..., start:, :], array[..., :start, :]], axis=2)
 
     def update_and_fetch(self, keys, values):
+        _validate_update(self, keys, values)
         length = keys.shape[2]
         if self.keys is None:
             self.keys = mx.zeros((*keys.shape[:2], self.window, keys.shape[-1]), keys.dtype)
@@ -109,7 +155,7 @@ class SlidingRingKVCache(AttentionSinkKVCache):
 
     @state.setter
     def state(self, value):
-        raise NotImplementedError("use reset; ring restoration lands with persistence")
+        raise NotImplementedError("restore physical ring storage with ssd_cache.load")
 
     def trim(self, n):
         raise NotImplementedError("sliding ring does not support speculative rollback")
