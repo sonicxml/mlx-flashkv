@@ -1,0 +1,99 @@
+"""Independent FP32 oracle on small histories, including strided capacity views."""
+
+import unittest
+from types import SimpleNamespace
+
+import mlx.core as mx
+
+from inkling_kv.cache import GlobalKVCache, GlobalQuantizedKVCache
+from inkling_kv.fused_attention import attention, scale_queries
+
+
+def scalar(x):
+    return float(x.item())
+
+
+def random(*shape):
+    return mx.random.normal(shape).astype(mx.bfloat16)
+
+
+def reference(q, k, v, r, w, *, sinks, offset):
+    def expand(a):
+        if isinstance(a, (tuple, list)):
+            a = mx.dequantize(*a, bits=8)
+        return mx.repeat(a.astype(mx.float32), 3, axis=1)
+
+    k, v = expand(k), expand(v)
+    scores = q.astype(mx.float32) @ k.swapaxes(-1, -2) / 128**0.5
+    dist = offset + mx.arange(q.shape[2])[:, None] - mx.arange(k.shape[2])
+    table = r.astype(mx.float32) @ w.astype(mx.float32)
+    bias = mx.take_along_axis(
+        table.transpose(0, 2, 1, 3), mx.clip(dist, 0, 1023)[None, None], axis=-1
+    )
+    scores = mx.where(
+        dist < 0, -mx.inf, scores + mx.where(dist < 1024, bias.astype(mx.bfloat16), 0)
+    )
+    probs = mx.softmax(mx.concatenate([scores, sinks[..., None]], axis=-1), axis=-1)
+    return probs[..., :-1] @ v
+
+
+class FusedTests(unittest.TestCase):
+    def test_global(self):
+        mx.random.seed(81)
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache):
+            peak = 0
+            for n, s in [(1, 1), (1, 7), (7, 7), (17, 255), (1, 1025), (7, 4099), (1, 4099)]:
+                with self.subTest(cache=cls.__name__, n=n, s=s):
+                    q = random(1, 24, n, 128)
+                    r = random(1, n, 24, 16)
+                    w = random(16, 1024) * 0.0625
+                    k, v = cls(s + 89).update_and_fetch(
+                        random(1, 8, s, 128), random(1, 8, s, 128) * 0.5
+                    )
+                    sinks = random(1, 24, n)
+                    for offset in (s - n, s - n - 3):
+                        args = (q, k, v, r, w)
+                        out = attention(*args, sinks=sinks, offset=offset)
+                        ref = reference(*args, sinks=sinks, offset=offset)
+                        self.assertEqual(out.dtype, q.dtype)
+                        error = mx.abs(out.astype(mx.float32) - ref)
+                        peak = max(peak, scalar(mx.max(error)))
+                        # BF16 output and tile probabilities round independently.
+                        self.assertLess(scalar(mx.max(error)), 0.01)
+                        self.assertLess(scalar(mx.mean(error)), 0.001)
+                    out = attention(*args, sinks=sinks + 100, offset=s - n)
+                    self.assertLess(scalar(mx.max(mx.abs(out))), 1e-25)
+            print(cls.__name__, "max absolute error", peak)
+
+    def test_scaling(self):
+        q = mx.ones((1, 3, 24, 128), mx.bfloat16)
+        r = q[..., :16]
+        config = SimpleNamespace(log_scaling_n_floor=8192, log_scaling_alpha=0.1)
+        for x in scale_queries(q, r, 8190, config):
+            self.assertEqual(scalar(x.max()), 1)
+        for x in scale_queries(q, r, 16383, config):
+            self.assertAlmostEqual(scalar(x.min()), 1.0693, delta=0.004)
+
+    def test_scratch(self):
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache):
+            for n in (1, 16):
+                peaks = []
+                for s in (2048, 32768):
+                    k, v = cls(s + 31).update_and_fetch(random(1, 8, s, 128), random(1, 8, s, 128))
+                    q, r, w, sinks = (
+                        random(1, 24, n, 128),
+                        random(1, n, 24, 16),
+                        random(16, 1024),
+                        random(1, 24, n),
+                    )
+                    mx.eval(q, r, w, sinks, k, v)
+                    mx.synchronize()
+                    mx.reset_peak_memory()
+                    before = mx.get_active_memory()
+                    out = attention(q, k, v, r, w, sinks=sinks, offset=s - n)
+                    mx.eval(out)
+                    mx.synchronize()
+                    peaks.append(mx.get_peak_memory() - before)
+                    del out
+                print(cls.__name__, n, "scratch bytes", peaks)
+                self.assertLessEqual(peaks[1], peaks[0] + 65536)

@@ -108,6 +108,7 @@ class MlxAdapter(EngineAdapter):
         kv_bits: int | None = None,
         kv_group_size: int = 64,
         prefill_chunk: int | str = "auto",
+        attention: str = "reference",
         mask_budget_gb: float = 6.0,
         reasoning_effort: str = "none",
         wired_limit: str = "recommended",
@@ -121,6 +122,11 @@ class MlxAdapter(EngineAdapter):
         if prefill_chunk != "auto" and int(prefill_chunk) < 1:
             raise ValueError("prefill chunk must be positive")
         self.prefill_chunk = prefill_chunk
+        if attention not in ("fused", "reference") or (
+            attention == "fused" and self.name != "inkling-kv"
+        ):
+            raise ValueError("fused attention requires inkling-kv")
+        self.attention = attention
         self.mask_budget_gb = mask_budget_gb
         self.reasoning_effort = reasoning_effort
         self.model: Any = None
@@ -173,6 +179,8 @@ class MlxAdapter(EngineAdapter):
         eos = gen_cfg.get("eos_token_id", cfg.get("eos_token_id"))
         self.eos_ids = set(eos if isinstance(eos, list) else [eos]) - {None}
         tc = self.lm.config
+        if isinstance(self, InklingKVAdapter) and self.attention == "fused":
+            self.set_attention("fused")
         self.n_heads = tc.num_attention_heads
         self.layer_indices = list(tc.layer_indices)
         self.visit_is_sliding = [tc.layer_is_sliding(i) for i in self.layer_indices]
@@ -243,6 +251,8 @@ class MlxAdapter(EngineAdapter):
     def _chunk_for(self, offset: int, remaining: int) -> int:
         if self.prefill_chunk != "auto":
             return min(int(self.prefill_chunk), remaining)
+        if isinstance(self, InklingKVAdapter) and self.attention == "fused":
+            return min(1024, remaining)
         # Inkling's global layers materialise a dense bf16 additive mask of
         # shape [1, H, chunk, S]. Keep it under mask_budget_gb.
         budget = self.mask_budget_gb * GB
@@ -276,10 +286,12 @@ class MlxAdapter(EngineAdapter):
                 mx.clear_cache()
             offset += c
             chunks.append(c)
-            if progress and len(chunks) % 8 == 0:
+            if progress and (len(chunks) % 8 == 0 or offset == n):
                 el = time.perf_counter() - t0
                 print(
-                    f"    prefill {offset}/{n} tok  {el:.1f}s  {offset / el:.0f} tok/s", flush=True
+                    f"    prefill {offset}/{n} tok  {el:.1f}s  {offset / el:.0f} tok/s "
+                    f"peak {mx.get_peak_memory() / GB:.2f} GiB",
+                    flush=True,
                 )
         if logits is None:
             raise ValueError("prefill() needs at least one prompt token")
@@ -414,15 +426,26 @@ class MlxAdapter(EngineAdapter):
 
 
 class InklingKVAdapter(MlxAdapter):
-    """Same attention arithmetic with fixed global capacity and sliding rings.
+    """Fixed global capacity, optional fused global attention and sliding rings.
 
     generate() reserves prompt plus requested decode capacity. Direct prefill()
     leaves at least 1,024 decode slots; exceeding capacity raises explicitly.
-    Use --mask-budget-gb 1.5 for 128K on the 48 GB benchmark machine: the
-    upstream dense relative mask remains a separate transient memory cost.
+    Use --mask-budget-gb 1.5 for 128K with reference attention on the 48 GB Mac.
     """
 
     name = "inkling-kv"
+
+    def set_attention(self, mode):
+        from inkling_kv.fused_attention import GlobalAttention
+
+        for layer in self.lm.model.layers:
+            if layer.is_sliding:
+                continue
+            a = layer.self_attn
+            if isinstance(a, GlobalAttention):
+                a = a.original
+            layer.self_attn = GlobalAttention(a) if mode == "fused" else a
+        self.attention = mode
 
     def generate(self, tokens, max_tokens, stop_at_eos=True, user_text=None, progress=False):
         self._capacity = len(tokens) + max_tokens + 1
@@ -810,6 +833,8 @@ def make_adapter(engine: str, model: str, **kw) -> EngineAdapter:
             "reasoning_effort",
             "wired_limit",
         }
+        if engine == "inkling-kv":
+            allowed.add("attention")
         adapter = InklingKVAdapter if engine == "inkling-kv" else MlxAdapter
         return adapter(model, **{k: v for k, v in kw.items() if k in allowed})
     if engine == "omlx":

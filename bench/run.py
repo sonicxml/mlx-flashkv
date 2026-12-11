@@ -117,6 +117,7 @@ def parse_args(argv=None):
     p.add_argument("--needles", type=int, default=4)
     p.add_argument("--decode-tokens", type=int, default=128)
     p.add_argument("--kv-bits", default="none", choices=["none", "8", "4"])
+    p.add_argument("--attention", choices=["reference", "fused"], default="reference")
     p.add_argument("--prefill-chunk", default="auto")
     p.add_argument("--mask-budget-gb", type=float, default=6.0)
     p.add_argument("--reasoning-effort", default="none")
@@ -151,6 +152,8 @@ def main(argv=None):
     a = parse_args(argv)
     if a.decode_tokens < 1 or ((a.needle or a.ssd_roundtrip) and not a.contexts.strip(", ")):
         raise ValueError("positive decode count and nonempty context list required")
+    if a.attention == "fused" and (a.engine != "inkling-kv" or a.golden_save):
+        raise ValueError("fused attention requires inkling-kv and an independent baseline")
     if a.golden and a.engine == "omlx":
         raise ValueError("golden token comparison requires an engine returning token IDs")
     if a.audit_eos and (not a.ssd_roundtrip or a.decode_tokens < 6):
@@ -193,6 +196,7 @@ def main(argv=None):
             revision=a.revision,
             kv_bits=kv_bits,
             prefill_chunk=a.prefill_chunk,
+            attention=a.attention,
             mask_budget_gb=a.mask_budget_gb,
             reasoning_effort=a.reasoning_effort,
             wired_limit=a.wired_limit,

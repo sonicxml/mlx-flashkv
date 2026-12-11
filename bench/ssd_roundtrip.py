@@ -52,6 +52,7 @@ def roundtrip(adapter, ids, case, ctx, n, *, threads, chunk_mib, do_sweep, audit
         path = Path(scratch) / "roundtrip.kv"
         check_path = path.with_suffix(".check.kv")
         snap = tm.Snapshot()
+        case_vm = snap.vm_before
         p = adapter.prefill(ids, progress=True)
         prefill_tel = snap.finish()
         tm.mlx_reset_peak()
@@ -108,6 +109,7 @@ def roundtrip(adapter, ids, case, ctx, n, *, threads, chunk_mib, do_sweep, audit
             "kv_bits": adapter.kv_bits,
             "prefill_s": p["prefill_s"],
             "ttft_s": p["prefill_s"],
+            "case_vm": tm.vm_delta(case_vm, tm.vm_stat()),
             "warm_decode_tok_s": warm["decode_tok_s"],
             "save": saved,
             "warm_tokens": warm["tokens"],
