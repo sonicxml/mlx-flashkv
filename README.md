@@ -1,12 +1,45 @@
 # mlx-flashkv
 
-Save an Inkling 2 Mini session to SSD and resume generation on Apple silicon without processing the prompt again.
+**Persist an MLX key/value cache on NVMe and resume generation without replaying the prompt.** This MLX extension and benchmark harness targets one million tokens on a single 48 GB Apple Silicon Mac. The longest verified run so far is **128K on Inkling 2 Mini**.
 
-At **130,993 prompt tokens**, the [recorded 8-bit run](results/phase3_ssd_io_opt.json) took **410 seconds** to process the prompt. Restoring the 2.30 GiB snapshot, verifying its contents, and computing the next token took **1.14 seconds**. The restored session matched all 256 tokens from the uninterrupted run.
+At 130,993 tokens, the [8-bit run](results/phase3_ssd_io_opt.json) spent **410.43 s** processing the prompt. Reading and verifying the 2.302 GiB snapshot took **0.874 s**. Including the first newly computed token brought resume time to **1.138 s**.
 
-This is a single-sequence research implementation built on MLX and mlx-vlm. The longest measured context is **128K**. One million tokens is the [design goal](SPEC.md).
+[Measured results](#measured-results) · [Quick start](#quick-start) · [Python example](#save-and-resume-a-session) · [Verification](#verification) · [Roadmap](#limitations-and-roadmap)
 
-[Quick start](#quick-start) · [Session example](#save-and-resume-a-session) · [Measurements](#measurements) · [Snapshot format](inkling_kv/SSD_FORMAT.md) · [Verification](#verification)
+## Why Apple Silicon needs a different I/O path
+
+MiniMax’s [MFlashKV](https://github.com/MiniMax-AI/MFlashKV) tackles SSD-backed KV storage on accelerators including NVIDIA Hopper. On Apple Silicon, the GPU, CPU and macOS file cache all draw from the same physical memory. A buffered load of a multi-gigabyte snapshot can leave file pages resident alongside the live KV arrays. With the model already loaded, that extra pressure can trigger compression or swap.
+
+Two decisions shape the restore path. First, instead of a buffered `mx.load()` of a safetensors file, the reader requests uncached I/O and fills the buffers that MLX will use. Second, worker threads issue OS reads and compute hashes without calling MLX, avoiding contention over Metal work. The main thread imports the buffers through zero-copy DLPack. **Zero-copy refers to the handoff to MLX**. The CPU still coordinates reads from SSD.
+
+## Architecture
+
+1. **Split KV cache · implemented.** Inkling 2 Mini reuses weights across layer visits. Each visit needs independent state. The [cache](inkling_kv/cache.py) preallocates full-history slabs for 8 global visits and keeps 40 sliding visits in fixed 1,024-row BF16 rings. Global KV can use BF16 or affine 8-bit values with a BF16 scale and bias per 64 values. The [adapter](bench/adapters.py) sets and restores the Metal wired limit and clears unused allocator memory after prefill.
+2. **SSD snapshots · implemented.** The generic [slab reader](inkling_kv/slab_io.py) uses `F_NOCACHE` and parallel `os.preadv` into page-aligned anonymous memory. By default, per-tensor and whole-payload SHA-256 checks overlap reads. The [Inkling snapshot layer](inkling_kv/ssd_cache.py) restores the physical rings, global allocations, convolution state, logical positions and pending token. Saves sync a temporary file before atomically replacing the destination. See the [v1 format](inkling_kv/SSD_FORMAT.md).
+3. **Fused Metal attention · planned for Phase 3B.** Reloading a snapshot helps only after the first prefill. The next bottleneck is the dense relative-position mask that global attention builds during that prefill.
+
+The project handles one sequence at a time. It uses MLX for execution, mlx-vlm for model loading and forward passes, and a Transformers tokenizer. It provides cache management and benchmarking, with no serving or request scheduling layer.
+
+## Measured results
+
+The [cold SSD runs](results/phase3_ssd_io_opt.json) used an Apple M5 Pro with 48 GB unified memory, macOS 27.2.1 arm64, Python 3.12.16, MLX 0.32.5 and mlx-vlm 0.8.4.
+
+- **Model** — [lmstudio-community/Inkling-2-Mini-MLX-4bit](https://huggingface.co/lmstudio-community/Inkling-2-Mini-MLX-4bit), revision `af9152e595415dd13dce300f88fcadbc845fb659`. Both KV formats use the same 4-bit weights.
+- **Generation** — warmed model and kernels, automatic prefill chunks, 1.5 GiB mask budget, recommended wired limit, four needles and 256 greedy decode tokens.
+- **Storage** — four readers, 4 MiB chunks. Prompt lengths below are actual token counts. Prefill starts with empty KV and excludes weight loading. Both load columns include cache reconstruction. Verified resume includes verified load and the first new decode step beyond the saved pending token.
+
+| Prompt tokens | Global KV | Snapshot | Prefill | Load without hashes | Verified load | Verified resume |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| 4,028 | BF16 | 0.316 GiB | 4.88 s | 0.085 s | 0.200 s | 0.278 s |
+| 4,028 | 8-bit | 0.244 GiB | 5.12 s | 0.081 s | 0.173 s | 0.307 s |
+| 32,707 | BF16 | 1.191 GiB | 47.00 s | 0.158 s | 0.488 s | 0.599 s |
+| 32,707 | 8-bit | 0.709 GiB | 51.71 s | 0.122 s | 0.347 s | 0.442 s |
+| 130,993 | BF16 | 4.191 GiB | 317.76 s | 0.388 s | 1.512 s | 1.938 s |
+| 130,993 | 8-bit | 2.302 GiB | 410.43 s | 0.320 s | 0.874 s | 1.138 s |
+
+At 128K the verified MLX handoff took **5.4 ms** in both formats. Without hashing, end-to-end loads reached **11.61 GB/s for BF16** and **7.73 GB/s for 8-bit**. The smaller 8-bit file loaded sooner despite the lower rate, though its initial prefill took longer. SHA-256 dominated verified loads. The [timing breakdown and reader sweep](STATUS.md) separate raw I/O from reconstruction and hashing.
+
+All 12 reload cases passed a separate byte-exact audit, matched **256/256** warm tokens at the same KV precision and scored **4/4** on the recorded needle check. The system recorded **zero swapouts** during those reload windows. The [report guide](results/README.md) maps these historical runs to source revisions. The [later integration run](results/verification_integration.json) exercised both formats at 4K with stricter recall and stopping checks.
 
 ## Quick start
 
@@ -31,6 +64,8 @@ uv run python -m bench.run --engine inkling-kv --ssd-roundtrip \
 The benchmark processes the prompt once, saves a snapshot, and generates a reference continuation. It then reloads twice, first with SHA-256 verification and then with hashing disabled. Look for `identical=True` and `recall=4/4` in both rows. Omit `--kv-bits 8` for BF16.
 
 The CLI removes its scratch snapshots and writes detailed JSONL to `results/raw/`. It takes an exclusive GPU lock. Run benchmarks one at a time.
+
+To reproduce the full table, replace `--contexts 4096` with `--contexts 4096,32768,131072` and add `--ssd-sweep`. Run once per KV format and keep the 1.5 GiB mask budget. Each 128K prefill takes several minutes. An earlier BF16 run exhausted Metal memory with a 6 GiB budget.
 
 ## Save and resume a session
 
@@ -65,36 +100,6 @@ with GpuLock():
 
 Keep the expected prompt hash separately from the snapshot. Verification is enabled by default. Checksums detect corruption, but they do not authenticate the file. Treat snapshots as sensitive session data and load only files you trust.
 
-## How it works
-
-Inkling 2 Mini revisits layers during inference. Each of the 48 visits needs its own state, even when two visits use the same weights.
-
-| State | Storage | What survives a reload |
-| --- | --- | --- |
-| 40 sliding visits | Fixed 1,024-row BF16 rings | Physical row order and logical position |
-| 8 global visits | Preallocated BF16 or affine 8-bit KV | Full history, spare capacity and quantization parameters where applicable |
-| Every visit | Four short-convolution slots | The per-visit convolution state |
-| Session | Prompt and model identity, pending token | The token already selected by prefill |
-
-[Cache updates](inkling_kv/cache.py) present chronological rows to attention. The [snapshot writer](inkling_kv/ssd_cache.py) saves the backing allocations in their original layout. The [reader](inkling_kv/slab_io.py) fills aligned buffers with parallel positional reads while hashing completed chunks. MLX shares those buffers through DLPack.
-
-## Measurements
-
-These are historical [cold SSD measurements](results/phase3_ssd_io_opt.json) on an Apple M5 Pro with a warmed model. Times exclude weight loading. **Verified load** includes reading, hashing and reconstructing the cache. **Resume** also includes computing the first new decode token.
-
-| Prompt tokens | Global KV | Snapshot | Prefill | Verified load | Resume |
-| ---: | :--- | ---: | ---: | ---: | ---: |
-| 4,028 | BF16 | 0.316 GiB | 4.88 s | 0.200 s | 0.278 s |
-| 4,028 | 8-bit | 0.244 GiB | 5.12 s | 0.173 s | 0.307 s |
-| 32,707 | BF16 | 1.191 GiB | 47.00 s | 0.488 s | 0.599 s |
-| 32,707 | 8-bit | 0.709 GiB | 51.71 s | 0.347 s | 0.442 s |
-| 130,993 | BF16 | 4.191 GiB | 317.76 s | 1.512 s | 1.938 s |
-| 130,993 | 8-bit | 2.302 GiB | 410.43 s | 0.874 s | 1.138 s |
-
-At 128K, 8-bit KV reduced snapshot size by 45% and took longer to prefill. The upstream attention implementation still builds a dense relative-position mask. Smaller snapshots alone do not remove that memory or compute cost.
-
-See the [benchmark history](STATUS.md) for memory pressure, baseline comparisons and the reader sweep. [Report provenance](results/README.md) explains the recorded revisions and measurement caveats.
-
 ## Verification
 
 | Command | Coverage |
@@ -108,3 +113,21 @@ Replace `BASE` with the starting commit and commit the candidate before comparin
 Token identity compares a restored session with its own warm reference. BF16 and 8-bit generation can differ. Recall checks name–code pairs anywhere before EOS, including reasoning, so it does not establish final-answer quality.
 
 For additional options run `uv run python -m bench.run --help`. The optional oMLX baseline requires a separate installation. Put `omlx` on `PATH` or set `OMLX_BIN` to its executable.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| [inkling_kv/](inkling_kv/) | KV storage, model patching, generic slab I/O and Inkling snapshots |
+| [bench/](bench/) | Model adapters, benchmark CLI, telemetry, recall prompts and verification gates |
+| [tests/](tests/) | Cache histories, snapshot corruption and failure cases, benchmark checks |
+| [results/](results/) | Recorded measurements and provenance under Git LFS |
+| [SPEC.md](SPEC.md) and [STATUS.md](STATUS.md) | Memory calculations, design constraints and experiment history |
+
+## Limitations and roadmap
+
+**Phase 3B targets first-prefill memory.** For one sequence, a dense BF16 mask with 24 heads, a 2,048-token chunk and 1,000,000 keys would occupy **98.3 GB**. Today the harness shrinks chunks to stay within budget. The proposed `mx.fast.metal_kernel` would compute relative bias and attention sinks inside attention, avoiding that allocation. Global attention would still have quadratic prefill work. The next validation points are 256K, 512K and then 1M.
+
+**The 1M estimate covers global KV only.** At [17 KiB per token](SPEC.md), one million tokens need 17.4 GB of 8-bit global KV including scales and biases. At the roughly 10–11.4 GB/s seen in the 128K raw read sweep, the data transfer alone would take about 1.5–2 seconds. This extrapolation excludes verification, other session state and decode. Neither a 1M prefill nor a 1M restore has been demonstrated.
+
+**Reuse and quality remain open.** Snapshots currently resume an exact prompt. Reusing a shared prefix across different prompts will require matching and restoring partial state. Downstream task accuracy and perplexity comparisons are still needed to quantify the cost of 8-bit KV. The generic reader is a starting point for other MLX models and oMLX integration. Each model still needs its own state mapping and continuation tests.
