@@ -1,0 +1,642 @@
+"""Engine adapters: one measurement loop for every engine.
+
+Interface (SPEC.md): prefill / decode / save_kv / load_kv / reset, plus a
+`generate()` convenience that composes them and returns a timing record with
+`prefill_s`, `ttft_s`, and steady-state `decode_tok_s` (token 0 excluded).
+
+NOTE: mlx-lm 0.32.2 has *no* Inkling 2 implementation (`inkling2_loop` is not
+a supported model_type). The reference MLX implementation lives in mlx-vlm
+(`mlx_vlm/models/inkling2/`), so `MlxAdapter` drives mlx-vlm's language model
+directly through its Python API (no HTTP, no generate() wrapper) and owns the
+cache + chunked-prefill loop itself. The CLI accepts `--engine mlx-lm` as an
+alias for this adapter.
+"""
+
+from __future__ import annotations
+
+import abc
+import json
+import os
+import signal
+import socket
+import subprocess
+import time
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, cast
+
+GB = 1024**3
+
+
+@dataclass
+class GenResult:
+    prompt_tokens: int
+    tokens: list[int]
+    text: str
+    prefill_s: float | None
+    ttft_s: float | None
+    decode_s: float | None
+    decode_tok_s: float | None
+    prefill_tok_s: float | None
+    eos_index: int | None = None  # index of first EOS in `tokens` (if any)
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class EngineAdapter(abc.ABC):
+    name: str = "base"
+    # HF tokenizer (transformers); typed loosely because its stubs are a union.
+    tokenizer: Any = None
+
+    @abc.abstractmethod
+    def load(self) -> dict[str, Any]: ...
+
+    @abc.abstractmethod
+    def encode_chat(self, user: str, system: str | None = None) -> list[int]: ...
+
+    def prefill(self, tokens: Sequence[int]) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def decode(self, n: int, stop_at_eos: bool = True) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def save_kv(self, path: str | Path) -> dict[str, Any]:
+        raise NotImplementedError("save_kv lands in Phase 3")
+
+    def load_kv(self, path: str | Path) -> dict[str, Any]:
+        raise NotImplementedError("load_kv lands in Phase 3")
+
+    def reset(self) -> None:
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def generate(
+        self,
+        tokens: Sequence[int],
+        max_tokens: int,
+        stop_at_eos: bool = True,
+        user_text: str | None = None,
+    ) -> GenResult: ...
+
+    def close(self) -> None:
+        return None
+
+
+# =========================================================================== MLX
+class MlxAdapter(EngineAdapter):
+    """Direct mlx-vlm Inkling 2 language model with our own prefill/decode loop."""
+
+    name = "mlx"
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        revision: str | None = None,
+        kv_bits: int | None = None,
+        kv_group_size: int = 64,
+        prefill_chunk: int | str = "auto",
+        mask_budget_gb: float = 6.0,
+        reasoning_effort: str = "none",
+        wired_limit: str = "recommended",
+    ):
+        self.model_id = model
+        self.wired_limit = wired_limit
+        self._prev_wired = None
+        self.revision = revision
+        self.kv_bits = kv_bits
+        self.kv_group_size = kv_group_size
+        self.prefill_chunk = prefill_chunk
+        self.mask_budget_gb = mask_budget_gb
+        self.reasoning_effort = reasoning_effort
+        self.model: Any = None
+        self.lm: Any = None
+        self.tokenizer: Any = None
+        self.cache: Any = None
+        self._last: Any = None  # last sampled token (mx.array)
+        self._first_token: int | None = None
+
+    # ------------------------------------------------------------- loading
+    def load(self) -> dict[str, Any]:
+        import mlx.core as mx
+        from huggingface_hub import snapshot_download
+        from mlx_vlm.utils import load_model
+        from transformers import AutoTokenizer
+
+        path = Path(self.model_id)
+        if not path.exists():
+            path = Path(snapshot_download(self.model_id, revision=self.revision))
+        self.model_path = path
+        # Wire Metal buffers (what mlx_lm.generate does). Without this macOS
+        # is free to compress/swap GPU buffers under pressure, which silently
+        # halves prefill throughput (observed in Phase 1, see STATUS.md).
+        wired_bytes = None
+        if self.wired_limit != "none" and mx.metal.is_available():
+            if self.wired_limit == "recommended":
+                wired_bytes = int(mx.device_info()["max_recommended_working_set_size"])
+            else:
+                wired_bytes = int(float(self.wired_limit) * GB)
+            self._prev_wired = mx.set_wired_limit(wired_bytes)
+        t0 = time.perf_counter()
+        self.model = load_model(path, lazy=False)
+        self.lm = self.model.language_model
+        mx.eval(self.lm.parameters())
+        load_s = time.perf_counter() - t0
+        self.tokenizer = AutoTokenizer.from_pretrained(str(path))
+        cfg = json.loads((path / "config.json").read_text())
+        gen_cfg = {}
+        if (path / "generation_config.json").exists():
+            gen_cfg = json.loads((path / "generation_config.json").read_text())
+        eos = gen_cfg.get("eos_token_id", cfg.get("eos_token_id"))
+        self.eos_ids = set(eos if isinstance(eos, list) else [eos]) - {None}
+        tc = self.lm.config
+        self.n_heads = tc.num_attention_heads
+        self.layer_indices = list(tc.layer_indices)
+        self.visit_is_sliding = [tc.layer_is_sliding(i) for i in self.layer_indices]
+        return {
+            "model_path": str(path),
+            "mlx_wired_limit_gb": round(wired_bytes / GB, 2) if wired_bytes else None,
+            "load_s": round(load_s, 2),
+            "quantization": cfg.get("quantization"),
+            "num_visits": len(self.layer_indices),
+            "global_visits": [v for v, s in enumerate(self.visit_is_sliding) if not s],
+            "eos_ids": sorted(self.eos_ids),
+        }
+
+    def encode_chat(self, user: str, system: str | None = None) -> list[int]:
+        msgs = ([{"role": "system", "content": system}] if system else []) + [
+            {"role": "user", "content": user}
+        ]
+        text = self.tokenizer.apply_chat_template(
+            msgs,
+            add_generation_prompt=True,
+            tokenize=False,
+            reasoning_effort=self.reasoning_effort,
+        )
+        return self.tokenizer.encode(text, add_special_tokens=False)
+
+    # ------------------------------------------------------------- cache
+    def _make_cache(self):
+        cache = self.lm.make_cache()
+        if self.kv_bits:
+            from mlx_vlm.models.cache import CacheList, QuantizedKVCache
+
+            # Experimental: quantize only the 8 global visits (the ones that
+            # grow with context). Sliding visits refuse quantization upstream.
+            for v, sliding in enumerate(self.visit_is_sliding):
+                if not sliding:
+                    conv_state = cache[v].caches[1]
+                    cache[v] = CacheList(
+                        QuantizedKVCache(group_size=self.kv_group_size, bits=self.kv_bits),
+                        conv_state,
+                    )
+        return cache
+
+    def reset(self) -> None:
+        import mlx.core as mx
+
+        self.cache = None
+        self._last = None
+        mx.clear_cache()
+
+    def kv_nbytes(self) -> dict[str, float]:
+        g = s = 0
+        for v, c in enumerate(self.cache or []):
+            kv = c.caches[0]
+            n = 0
+            for name in ("keys", "values"):
+                a = getattr(kv, name, None)
+                if a is None:
+                    continue
+                if isinstance(a, (tuple, list)):
+                    n += sum(x.nbytes for x in a)
+                else:
+                    n += a.nbytes
+            if self.visit_is_sliding[v]:
+                s += n
+            else:
+                g += n
+        return {"kv_global_alloc_gb": round(g / GB, 3), "kv_sliding_alloc_gb": round(s / GB, 3)}
+
+    def _chunk_for(self, offset: int, remaining: int) -> int:
+        if self.prefill_chunk != "auto":
+            return min(int(self.prefill_chunk), remaining)
+        # Inkling's global layers materialise a dense bf16 additive mask of
+        # shape [1, H, chunk, S]. Keep it under mask_budget_gb.
+        budget = self.mask_budget_gb * GB
+        c = 2048
+        while c > 128 and self.n_heads * c * (offset + c + 1) * 2 > budget:
+            c //= 2
+        return min(c, remaining)
+
+    # ------------------------------------------------------------- prefill
+    def _step_logits(self, ids):
+        out = self.lm(inputs=ids, cache=self.cache)
+        return out.logits
+
+    def prefill(self, tokens: Sequence[int], progress: bool = False) -> dict[str, Any]:
+        import mlx.core as mx
+
+        self.cache = self._make_cache()
+        toks = mx.array(list(tokens), dtype=mx.int32)[None]
+        n = toks.shape[1]
+        offset = 0
+        chunks = []
+        t0 = time.perf_counter()
+        logits = None
+        while offset < n:
+            c = self._chunk_for(offset, n - offset)
+            logits = self._step_logits(toks[:, offset : offset + c])
+            if offset + c < n:
+                mx.eval([cl.state for cl in self.cache])
+                mx.clear_cache()
+            offset += c
+            chunks.append(c)
+            if progress and len(chunks) % 8 == 0:
+                el = time.perf_counter() - t0
+                print(
+                    f"    prefill {offset}/{n} tok  {el:.1f}s  {offset / el:.0f} tok/s", flush=True
+                )
+        if logits is None:
+            raise ValueError("prefill() needs at least one prompt token")
+        y = mx.argmax(logits[:, -1, :], axis=-1)
+        mx.eval(y)
+        first = int(cast("int", y.item()))
+        t1 = time.perf_counter()
+        # Release the prefill transients held in MLX's buffer cache. Without
+        # this, ~12-18 GB of freed prefill buffers sit in the cache at 32K and,
+        # with the wired limit set, decode collapses from ~24 to ~3.5 tok/s
+        # (allocator pressure near the wired limit). Measured in Phase 1.
+        cache_before_clear = mx.get_cache_memory()
+        mx.clear_cache()
+        clear_s = time.perf_counter() - t1
+        self._last = y
+        self._first_token = first
+        return {
+            "clear_cache_s": clear_s,
+            "mlx_cache_gb_before_clear": round(cache_before_clear / GB, 3),
+            "prefill_s": t1 - t0,  # includes first-token logits + argmax (== TTFT here)
+            "first_token": first,
+            "chunk_sizes": sorted(set(chunks)),
+            "n_chunks": len(chunks),
+        }
+
+    # ------------------------------------------------------------- decode
+    def decode(self, n: int, stop_at_eos: bool = True) -> dict[str, Any]:
+        """Greedy decode n-1 more tokens after the prefill token (pipelined)."""
+        import mlx.core as mx
+
+        def step(y):
+            logits = self._step_logits(y.reshape(1, 1))
+            return mx.argmax(logits[:, -1, :], axis=-1)
+
+        tokens = [self._first_token]
+        times = [time.perf_counter()]
+        y = self._last
+        nxt = step(y)
+        mx.async_eval(nxt)
+        eos_index = 0 if self._first_token in self.eos_ids else None
+        for i in range(1, n):
+            cur = nxt
+            if i < n - 1:
+                nxt = step(cur)
+                mx.async_eval(nxt)
+            tok = int(cast("int", cur.item()))
+            times.append(time.perf_counter())
+            tokens.append(tok)
+            if tok in self.eos_ids and eos_index is None:
+                eos_index = i
+                if stop_at_eos:
+                    break
+        self._last = cur if n > 1 else y
+        dec_s = times[-1] - times[0]
+        k = len(tokens) - 1
+        return {
+            "tokens": tokens,
+            "decode_s": dec_s,
+            "decode_tok_s": (k / dec_s) if k >= 1 and dec_s > 0 else None,
+            "eos_index": eos_index,
+        }
+
+    def generate(
+        self,
+        tokens: Sequence[int],
+        max_tokens: int,
+        stop_at_eos: bool = True,
+        user_text: str | None = None,
+        progress: bool = False,
+    ) -> GenResult:
+        p = self.prefill(tokens, progress=progress)
+        d = self.decode(max_tokens, stop_at_eos=stop_at_eos)
+        toks = d["tokens"]
+        cut = toks[: d["eos_index"]] if d["eos_index"] is not None else toks
+        text = str(self.tokenizer.decode(cut, skip_special_tokens=False))
+        kv = self.kv_nbytes()
+        n = len(tokens)
+        return GenResult(
+            prompt_tokens=n,
+            tokens=toks,
+            text=text,
+            prefill_s=round(p["prefill_s"], 4),
+            ttft_s=round(p["prefill_s"], 4),
+            decode_s=round(d["decode_s"], 4),
+            decode_tok_s=round(d["decode_tok_s"], 2) if d["decode_tok_s"] else None,
+            prefill_tok_s=round(n / p["prefill_s"], 1),
+            eos_index=d["eos_index"],
+            extra={
+                "chunk_sizes": p["chunk_sizes"],
+                "n_chunks": p["n_chunks"],
+                "mlx_cache_gb_before_clear": p["mlx_cache_gb_before_clear"],
+                **kv,
+            },
+        )
+
+    def close(self) -> None:
+        import mlx.core as mx
+
+        if self._prev_wired is not None:
+            mx.set_wired_limit(self._prev_wired)
+            self._prev_wired = None
+
+
+class InklingKVAdapter(MlxAdapter):
+    """Same attention arithmetic with fixed global capacity and sliding rings.
+
+    generate() reserves prompt plus requested decode capacity. Direct prefill()
+    leaves at least 1,024 decode slots; exceeding capacity raises explicitly.
+    Use --mask-budget-gb 1.5 for 128K on the 48 GB benchmark machine: the
+    upstream dense relative mask remains a separate transient memory cost.
+    """
+
+    name = "inkling-kv"
+
+    def generate(self, tokens, max_tokens, stop_at_eos=True, user_text=None, progress=False):
+        self._capacity = len(tokens) + max_tokens + 1
+        return super().generate(
+            tokens, max_tokens, stop_at_eos=stop_at_eos, user_text=user_text, progress=progress
+        )
+
+    def prefill(self, tokens, progress=False):
+        self._capacity = max(getattr(self, "_capacity", 0), len(tokens) + 1024)
+        return super().prefill(tokens, progress=progress)
+
+    def _make_cache(self):
+        from mlx_vlm.models.cache import ArraysCache, CacheList
+
+        from inkling_kv import GlobalKVCache, GlobalQuantizedKVCache, SlidingRingKVCache
+
+        if self.kv_bits not in (None, 8):
+            raise ValueError("inkling-kv supports bf16 or 8-bit global KV")
+        return [
+            CacheList(
+                SlidingRingKVCache()
+                if sliding
+                else (
+                    GlobalQuantizedKVCache(self._capacity, self.kv_group_size)
+                    if self.kv_bits
+                    else GlobalKVCache(self._capacity)
+                ),
+                ArraysCache(4),
+            )
+            for sliding in self.visit_is_sliding
+        ]
+
+
+# =========================================================================== oMLX
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class OmlxAdapter(EngineAdapter):
+    """Baseline: oMLX's OpenAI-compatible server, started and torn down per session.
+
+    The server runs in its own process group and is killed (TERM, then KILL)
+    in close(), so it never lingers on the GPU. Its prefix/SSD caches are
+    disabled (--no-cache) so repeated prompts cannot fake TTFT.
+    """
+
+    name = "omlx"
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        omlx_bin: str = "omlx",
+        model_dir: str = "~/.omlx-bench/models",
+        model_name: str = "inkling-2-mini",
+        reasoning_effort: str = "none",
+        startup_timeout: float = 600.0,
+        log_path: str | None = None,
+    ):
+        self.model_id = model
+        self.omlx_bin = os.path.expanduser(omlx_bin)
+        self.model_dir = Path(os.path.expanduser(model_dir))
+        self.model_name = model_name
+        self.reasoning_effort = reasoning_effort
+        self.startup_timeout = startup_timeout
+        self.log_path = log_path
+        self.proc: subprocess.Popen | None = None
+        self.tokenizer: Any = None
+
+    def load(self) -> dict[str, Any]:
+        import httpx
+        from huggingface_hub import snapshot_download
+        from transformers import AutoTokenizer
+
+        # `omlx serve` persists CLI flags (e.g. --no-cache) into
+        # ~/.omlx/settings.json; snapshot it so close() can restore the
+        # user's own settings.
+        self._settings_path = Path(os.path.expanduser("~/.omlx/settings.json"))
+        self._settings_backup = (
+            self._settings_path.read_bytes() if self._settings_path.exists() else None
+        )
+        src = Path(self.model_id)
+        if not src.exists():
+            src = Path(snapshot_download(self.model_id))
+        self.model_dir.mkdir(parents=True, exist_ok=True)
+        link = self.model_dir / self.model_name
+        if not link.exists():
+            link.symlink_to(src.resolve() if src.is_symlink() else src)
+        self.tokenizer = AutoTokenizer.from_pretrained(str(src))
+        self.port = _free_port()
+        self.base = f"http://127.0.0.1:{self.port}"
+        log = open(self.log_path or os.devnull, "w")  # noqa: SIM115 - handed to the server
+        t0 = time.perf_counter()
+        self.proc = subprocess.Popen(
+            [
+                self.omlx_bin,
+                "serve",
+                "--model-dir",
+                str(self.model_dir),
+                "--port",
+                str(self.port),
+                "--no-cache",
+                "--max-concurrent-requests",
+                "1",
+                "--log-level",
+                "info",
+            ],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        self.client = httpx.Client(timeout=httpx.Timeout(3600.0, connect=5.0))
+        deadline = time.time() + self.startup_timeout
+        models = None
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"omlx exited early (code {self.proc.returncode}); see {self.log_path}"
+                )
+            try:
+                r = self.client.get(f"{self.base}/v1/models")
+                if r.status_code == 200:
+                    models = [m["id"] for m in r.json().get("data", [])]
+                    break
+            except Exception:
+                pass
+            time.sleep(1.0)
+        if models is None:
+            self.close()
+            raise RuntimeError("omlx server did not come up")
+        if self.model_name not in models:
+            self.close()
+            raise RuntimeError(f"omlx did not discover {self.model_name}: {models}")
+        # Warm-load the model so load time is not billed to the first TTFT.
+        w0 = time.perf_counter()
+        self._chat("Say OK.", max_tokens=2)
+        return {
+            "server_pid": self.proc.pid,
+            "startup_s": round(w0 - t0, 2),
+            "warm_load_s": round(time.perf_counter() - w0, 2),
+            "models": models,
+        }
+
+    def encode_chat(self, user: str, system: str | None = None) -> list[int]:
+        msgs = ([{"role": "system", "content": system}] if system else []) + [
+            {"role": "user", "content": user}
+        ]
+        text = self.tokenizer.apply_chat_template(
+            msgs,
+            add_generation_prompt=True,
+            tokenize=False,
+            reasoning_effort=self.reasoning_effort,
+        )
+        return self.tokenizer.encode(text, add_special_tokens=False)
+
+    def _chat(self, user: str, max_tokens: int, ignore_eos: bool = False):
+        body = {
+            "model": self.model_name,
+            "messages": [{"role": "user", "content": user}],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "reasoning_effort": self.reasoning_effort,
+            "chat_template_kwargs": {"reasoning_effort": self.reasoning_effort},
+        }
+        if ignore_eos:
+            body["ignore_eos"] = True
+        t0 = time.perf_counter()
+        times: list[float] = []
+        text = []
+        usage = None
+        with self.client.stream("POST", f"{self.base}/v1/chat/completions", json=body) as r:
+            r.raise_for_status()
+            for line in r.iter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                obj = json.loads(data)
+                if obj.get("usage"):
+                    usage = obj["usage"]
+                for ch in obj.get("choices", []):
+                    delta = ch.get("delta", {})
+                    piece = (
+                        (delta.get("content") or "")
+                        + (delta.get("reasoning_content") or "")
+                        + (delta.get("reasoning") or "")
+                    )
+                    if piece:
+                        times.append(time.perf_counter())
+                        text.append(piece)
+        return t0, times, "".join(text), usage
+
+    def generate(
+        self,
+        tokens: Sequence[int],
+        max_tokens: int,
+        stop_at_eos: bool = True,
+        user_text: str | None = None,
+    ) -> GenResult:
+        if user_text is None:
+            raise ValueError(
+                "OmlxAdapter needs user_text (it applies the chat template server-side)"
+            )
+        t0, times, text, usage = self._chat(user_text, max_tokens, ignore_eos=not stop_at_eos)
+        usage = usage or {}
+        ctoks = usage.get("completion_tokens") or len(times)
+        ptoks = usage.get("prompt_tokens") or len(tokens)
+        ttft = (times[0] - t0) if times else None
+        dec_s = (times[-1] - times[0]) if len(times) > 1 else None
+        dts = ((ctoks - 1) / dec_s) if dec_s and ctoks > 1 else None
+        return GenResult(
+            prompt_tokens=ptoks,
+            tokens=[],
+            text=text,
+            prefill_s=None,
+            ttft_s=round(ttft, 4) if ttft else None,
+            decode_s=round(dec_s, 4) if dec_s else None,
+            decode_tok_s=round(dts, 2) if dts else None,
+            prefill_tok_s=round(ptoks / ttft, 1) if ttft else None,
+            extra={
+                "usage": usage,
+                "stream_chunks": len(times),
+                "server_pid": self.proc.pid if self.proc else None,
+            },
+        )
+
+    def reset(self) -> None:
+        pass
+
+    def close(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+                self.proc.wait(timeout=30)
+            except Exception:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                    self.proc.wait(timeout=10)
+                except Exception:
+                    pass
+        self.proc = None
+        backup = getattr(self, "_settings_backup", None)
+        if backup is not None:
+            self._settings_path.write_bytes(backup)
+            self._settings_backup = None
+
+
+def make_adapter(engine: str, model: str, **kw) -> EngineAdapter:
+    if engine in ("mlx", "mlx-lm", "mlx-vlm", "inkling-kv"):
+        allowed = {
+            "revision",
+            "kv_bits",
+            "prefill_chunk",
+            "mask_budget_gb",
+            "reasoning_effort",
+            "wired_limit",
+        }
+        adapter = InklingKVAdapter if engine == "inkling-kv" else MlxAdapter
+        return adapter(model, **{k: v for k, v in kw.items() if k in allowed})
+    if engine == "omlx":
+        allowed = {"reasoning_effort", "log_path"}
+        return OmlxAdapter(model, **{k: v for k, v in kw.items() if k in allowed})
+    raise ValueError(f"unknown engine {engine}")

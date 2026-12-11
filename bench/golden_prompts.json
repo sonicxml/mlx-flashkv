@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "notes": "Greedy (argmax) golden set for the bit-exact gate. reasoning_effort=none. Keep prompts short and stable; never edit an existing prompt, append new ones with new ids.",
+  "max_tokens": 64,
+  "prompts": [
+    {"id": "code-fizzbuzz", "kind": "code", "prompt": "Write a Python function fizzbuzz(n) that returns a list of strings for 1..n. Only output the code."},
+    {"id": "code-bug", "kind": "code", "prompt": "Find the bug and give the one-line fix:\n\ndef mean(xs):\n    return sum(xs) / len(xs) - 1"},
+    {"id": "code-sql", "kind": "code", "prompt": "Write a SQL query that returns the 3 customers with the highest total order amount from tables customers(id, name) and orders(id, customer_id, amount)."},
+    {"id": "math-arith", "kind": "math", "prompt": "What is 1234 * 5678? Answer with just the number."},
+    {"id": "math-word", "kind": "math", "prompt": "A train leaves at 9:40 and arrives at 13:15. How many minutes is the trip? Show one line of work, then the answer."},
+    {"id": "reason-logic", "kind": "reasoning", "prompt": "Alice is taller than Bob. Bob is taller than Carol. Is Carol taller than Alice? Answer yes or no, then explain in one sentence."},
+    {"id": "reason-units", "kind": "reasoning", "prompt": "A GPU has 307 GB/s of memory bandwidth and each generated token must read 20 GB. What is the maximum tokens per second? One sentence."},
+    {"id": "recall-list", "kind": "recall", "prompt": "Memorize this list: falcon, 7291, orchid, Lisbon, 0.618. Now repeat the list exactly, in order, separated by commas."},
+    {"id": "recall-kv", "kind": "recall", "prompt": "Facts: the blue box holds 41 coins; the red box holds 17 coins; the green box holds 88 coins. How many coins are in the red box? Answer with just the number."},
+    {"id": "recall-copy", "kind": "recall", "prompt": "Copy this string exactly, character for character: kZ9-QQ7_mx4@vR2#Lp0"}
+  ]
+}

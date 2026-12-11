@@ -1,0 +1,36 @@
+[project]
+name = "inkling-1m-kv"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "mlx>=0.32.5",
+    "mlx-lm>=0.32.2",
+    "mlx-vlm==0.8.4",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.7",
+    "ty>=1.4.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["."]
+extend-exclude = ["results"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PL", "N"]
+ignore = [
+    "PLR0912", "PLR0913", "PLR0915", "PLR2004",  # benchmark CLI: long functions / magic numbers are fine
+    "PLC0415",  # lazy imports keep `mlx`/`transformers` off the import path of light modules
+    "RUF001",
+]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.ty.environment]
+python = "./.venv"
+python-version = "3.12"
