@@ -34,3 +34,33 @@ language mask, and the local oMLX custom kernel tree.
   history is bounded. Expect BF16 differences from reduction order and
   probability rounding. Keep the original path selectable and gate default
   changes on the independent golden file.
+
+## Implementation and numerical contract
+
+GlobalAttention wraps only the four global attention objects after loading.
+The wrapper uses the installed projections and short convolutions and leaves
+each visit's cache, SSD payload format and sliding layers unchanged. The
+kernel API expects the physical layout returned by these caches, with unit
+inner stride and tightly packed rows inside each head. The head stride may
+exceed the logical length. It is specific to unsharded BF16 Mini on Metal.
+
+Three SIMD groups process eight query rows per sibling, cooperatively loading
+32 keys and values into 16 KiB of threadgroup memory. They skip fully future
+tiles and put the zero sink in the last tile or a spare tile. The matrix
+fragment lane layout was checked on the M5 Pro. Accumulators, running max and
+sum are FP32. As in the measured M5 SDPA path, limiting the probability
+operand of P×V to ten explicit mantissa bits improves agreement. On a
+synthetic 60 by 60 BF16 test this reduced the fraction of different output
+elements from about 11% to below 0.04% after matching tile boundaries.
+Packed prefill rounds reconstructed values to BF16 in shared memory.
+Decode keeps them in FP32 and uses one SIMD group per KV head and partition.
+It loads four channels per lane once for all three heads. The reduction
+combines 32 short or 512 long partitions with FP32 normalization. Only the
+partition containing index S consumes the sink. Neither path writes scores
+to device memory. Scratch is bounded in history length for fixed Q.
+
+The FP32 oracle uses ordinary MLX array operations on small cases, with
+BF16-rounded relative bias and MLX dequantization. Tests require maximum
+absolute error below 0.01 and mean below 0.001 for the seeded input scale.
+Neither tolerance promises greedy identity after 48 visits. See STATUS.md
+for the independent gate and first differing positions.

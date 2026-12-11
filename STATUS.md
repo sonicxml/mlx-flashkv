@@ -249,3 +249,100 @@ Reproduce: `uv run python -m bench.run --engine inkling-kv --ssd-roundtrip
 --contexts 4096,32768,131072 --decode-tokens 256 --mask-budget-gb 1.5 --ssd-sweep`;
 repeat with `--kv-bits 8`. Optional `--ssd-read-threads 4
 --ssd-read-chunk-mib 4` selects the measured defaults. GPU lock remains mandatory.
+
+## Phase 3B experimental fused global attention
+
+Candidate `aa79b94` against `5534914`, pinned Mini on the M5 Pro above.
+[Consolidated report](results/phase3b_fused_attention.json) and
+[implementation notes](NOTES_PHASE3B.md). Reference remains the default.
+Use `--engine inkling-kv --attention fused` to opt in. Auto uses a fixed
+1,024-token chunk. The global path ignores the dense mask budget. The
+40 sliding visits retain their bounded upstream masks.
+
+### Correctness
+
+The BF16 fused gate passed 8/10 prompts. Same-process replay of each first
+difference used identical prefixes and the unmodified baseline. Margins
+are winner minus runner-up logits. Positions start at zero.
+
+| Prompt | Position | Reference token | Margin | Fused token | Margin |
+|---|---:|---:|---:|---:|---:|
+| code-fizzbuzz | 52 | 150107 | 0.073996 | 150366 | 0.035767 |
+| code-sql | 37 | 166910 | 0.017000 | 196980 | 0.062157 |
+
+The first prototype also scored 8/10, with flips at code-sql 20 and
+math-word 34. A second prototype flipped code-bug 51 and code-sql 20.
+The report retains both sets of replay margins. The final rerun reproduced
+all ten fused token hashes. The reference
+integration passed 10/10 and both 4K snapshot formats. Maximum absolute
+error against the small FP32 oracle was 0.004211 for BF16 and 0.006233
+for packed KV. From 2,048 to 32,768 keys, Metal peak above live inputs
+stayed at 6,395,908 bytes for decode and 98,308 bytes for Q=16 in both
+formats. This counts outputs and split partials, excluding live slabs.
+
+### Fused ladder
+
+One warmed run per row, 256 greedy tokens, four name/code pairs before EOS.
+RSS is sampled at prefill end for snapshot cases and after generation for
+needle-only cases. Swapouts are system-wide pages during the measured case.
+Timings include evaluation of the last chunk. A separate 4K 8-bit chunk
+screen with eight generated tokens measured 5.24 s at 1,024, 5.38 s at
+2,048 and 10.61 s at 4,096. The last incurred 279,056 swapouts (4.258 GiB).
+The screen was for timing only.
+
+| Actual tokens | KV | TTFT s | Prefill tok/s | Decode tok/s | Peak Metal GiB | RSS GiB | Swapouts | Recall |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 4,028 | BF16 | 5.38 | 749 | 27.10 | 20.62 | 16.53 | 0 | 4/4 |
+| 4,028 | 8-bit | 5.87 | 686 | 27.19 | 20.55 | 16.53 | 0 | 4/4 |
+| 32,707 | BF16 | 55.00 | 595 | 24.87 | 21.50 | 16.54 | 0 | 4/4 |
+| 32,707 | 8-bit | 53.49 | 612 | 25.31 | 21.15 | 16.54 | 0 | 4/4 |
+| 130,993 | BF16 | 375.51 | 349 | 18.35 | 24.50 | 16.65 | 1,172 | 4/4 |
+| 130,993 | 8-bit | 394.51 | 332 | 19.82 | 22.61 | 16.65 | 0 | 4/4 |
+| 262,061 | 8-bit | 1,151.36 | 228 | 15.96 | 24.74 | 16.15 | 39,589 | 4/4 |
+
+Relative to historical 128K figures, peak Metal fell about 4.8 GiB for
+BF16 and 7.2 GiB for 8-bit. BF16 prefill regressed from 317.76 s and
+8-bit improved from 410.43 s. Both 32K prefills were slower. Treat these
+as single-run observations, especially the BF16 case with swap activity.
+
+| Tokens | KV | Snapshot GiB | Verified load s | GB/s | Resume s | Unverified load s | GB/s | Resume s |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 4,028 | BF16 | 0.316 | 0.199 | 1.70 | 0.246 | 0.080 | 4.22 | 0.131 |
+| 4,028 | 8-bit | 0.244 | 0.186 | 1.40 | 0.231 | 0.081 | 3.24 | 0.124 |
+| 262,061 | 8-bit | 4.427 | 1.625 | 2.92 | 1.850 | 0.420 | 11.33 | 0.783 |
+
+All six cold reloads were byte-exact, matched 256/256 warm tokens, recalled
+4/4 and had zero reload swapouts. The 256K save took 3.392 s. Its prefill
+incurred 39,589 swapouts (0.604 GiB), so the full case failed the zero-swap
+goal. No OOM occurred. Full-model scaling stopped here.
+
+### Longer histories
+
+Adding the incremental 17 KiB/token slab cost to the measured peak gives
+about 28.99 GiB at 524,288 and 37.49 GiB at 1,048,576, versus 37.44 GiB
+recommended. The largest packed slab is about 1 GiB, under the 28.08 GiB
+buffer limit. A linear plus quadratic fit to 128K and 256K estimates 63
+and 222 minutes of prefill respectively. These are projections. The host
+already swapped at 256K. Test a quieter machine and smaller transient
+allocations before scaling, then address quadratic attention time.
+
+`uv run python -m bench.attention_probe` exercised one packed global visit at
+both longer lengths with uniform scores, distinct per-head values and spare
+capacity. Both matched the rounded analytical result with zero swapouts and
+identical scratch (6,395,908 bytes for decode, 65,540 for Q=9). No full
+model, needles or SSD reload was tested at those lengths.
+
+Reproduce the ladder with `uv run python -m bench.run --engine inkling-kv
+--attention fused --decode-tokens 256 --needle --contexts 32768,131072`
+and repeat with `--kv-bits 8`. For cold cases replace the needle flag with
+`--ssd-roundtrip` and use 4096 for both formats and 262144 only for 8-bit.
+Run `--golden` separately, then `uv run python -m bench.attention_audit
+<golden-jsonl>` for first differences.
+
+The standard comparison of 5534914 and aa79b94 passed with three valid
+alternating pairs. The probe uses each adapter's default, which remained
+reference in both revisions. Fixed-length decode medians rose 3.83% for
+BF16 and 3.68% for 8-bit. EOS-aware rates fell 1.34% and 2.08% respectively.
+These samples check the default path only. The later 340bf7c commit
+adds the long probe and tests and drops the premature final progress line.
+The TTFT timer already waited for the logits and all cache writes.
