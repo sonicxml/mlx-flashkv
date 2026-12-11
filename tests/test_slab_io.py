@@ -52,3 +52,36 @@ class SlabIOTests(unittest.TestCase):
                 read_slab(
                     f.fileno(), 0, 3, config, pool, payload=hashlib.sha256(), expected="wrong"
                 )
+
+    def test_hash_failure_preserves_error(self):
+        config = ReadConfig()
+
+        class Broken:
+            def update(self, data):
+                raise RuntimeError("hash failed")
+
+        with tempfile.TemporaryFile() as f, reader_pool(config) as pool:
+            f.write(b"abc")
+            f.flush()
+            with self.assertRaisesRegex(RuntimeError, "hash failed"):
+                read_slab(f.fileno(), 0, 3, config, pool, payload=Broken())
+
+    def test_interrupt_retry_and_empty(self):
+        config = ReadConfig()
+        with tempfile.TemporaryFile() as f, reader_pool(config) as pool:
+            f.write(b"a")
+            f.flush()
+            real = os.preadv
+
+            def interrupted(fd, buffers, offset):
+                if offset == 0 and not calls:
+                    calls.append(1)
+                    raise InterruptedError
+                return real(fd, buffers, offset)
+
+            calls = []
+            with patch("os.preadv", interrupted):
+                for size in (0, 1):
+                    with read_slab(f.fileno(), 0, size, config, pool)[0] as slab:
+                        self.assertEqual(slab[:size], b"a"[:size])
+            self.assertEqual(calls, [1])

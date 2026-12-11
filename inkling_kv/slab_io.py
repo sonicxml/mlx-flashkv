@@ -5,6 +5,7 @@ import hashlib
 import mmap
 import os
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -23,7 +24,8 @@ class ReadConfig:
             raise ValueError("chunk_bytes must be a multiple of 16384")
 
 
-def _pread_into(fd, view, offset):
+def _pread_into(fd: int, slab: memoryview, start: int, stop: int, offset: int) -> float:
+    view = slab[start:stop]
     done = 0
     try:
         while done < len(view):
@@ -40,7 +42,16 @@ def _pread_into(fd, view, offset):
         view.release()
 
 
-def read_slab(fd, offset, size, config, executor, *, payload=None, expected=None):
+def read_slab(
+    fd: int,
+    offset: int,
+    size: int,
+    config: ReadConfig,
+    executor: tuple[ThreadPoolExecutor, ThreadPoolExecutor],
+    *,
+    payload=None,
+    expected: str | None = None,
+) -> tuple[mmap.mmap, dict[str, float]]:
     """Read one slab into page-aligned storage, hashing in manifest order.
 
     Outstanding reads write disjoint ranges. The caller hashes completed ranges
@@ -50,6 +61,8 @@ def read_slab(fd, offset, size, config, executor, *, payload=None, expected=None
     raw_read_s is critical-path read completion, verify_s is CPU wall time spent
     hashing; these overlap and must not be added to estimate elapsed time.
     """
+    if size < 0 or offset < 0:
+        raise ValueError("negative slab size or offset")
     storage = mmap.mmap(
         -1, max((size + PAGE_ALIGNMENT - 1) // PAGE_ALIGNMENT * PAGE_ALIGNMENT, PAGE_ALIGNMENT)
     )
@@ -65,7 +78,8 @@ def read_slab(fd, offset, size, config, executor, *, payload=None, expected=None
         for start, stop, future in futures:
             future.result()
             t = time.perf_counter()
-            h.update(view[start:stop])
+            with view[start:stop] as chunk:
+                h.update(chunk)
             elapsed += time.perf_counter() - t
         return h.hexdigest(), elapsed
 
@@ -74,7 +88,11 @@ def read_slab(fd, offset, size, config, executor, *, payload=None, expected=None
         for start in range(0, size, config.chunk_bytes):
             stop = min(start + config.chunk_bytes, size)
             futures.append(
-                (start, stop, executor[0].submit(_pread_into, fd, view[start:stop], offset + start))
+                (
+                    start,
+                    stop,
+                    executor[0].submit(_pread_into, fd, view, start, stop, offset + start),
+                )
             )
         if payload is not None:
             digest_future = executor[1].submit(tensor_digest)
@@ -82,7 +100,8 @@ def read_slab(fd, offset, size, config, executor, *, payload=None, expected=None
             read_end = max(read_end, future.result())
             if payload is not None:
                 t = time.perf_counter()
-                payload.update(view[start:stop])
+                with view[start:stop] as chunk:
+                    payload.update(chunk)
                 verify_s += time.perf_counter() - t
         tensor_sha256_s = 0.0
         if digest_future is not None:
@@ -112,7 +131,7 @@ def read_slab(fd, offset, size, config, executor, *, payload=None, expected=None
 
 
 @contextlib.contextmanager
-def reader_pool(config):
+def reader_pool(config: ReadConfig) -> Iterator[tuple[ThreadPoolExecutor, ThreadPoolExecutor]]:
     # A separate hasher can consume the first completed chunk immediately,
     # instead of sitting behind the rest of the slab's queued read tasks.
     with (
