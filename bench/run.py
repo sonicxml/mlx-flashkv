@@ -71,6 +71,7 @@ def parse_args(argv=None):
     p.add_argument(
         "--needle", action="store_true", help="context benchmark with multi-needle recall"
     )
+    p.add_argument("--ssd-roundtrip", action="store_true")
     p.add_argument("--needles", type=int, default=4)
     p.add_argument("--decode-tokens", type=int, default=128)
     p.add_argument("--kv-bits", default="none", choices=["none", "8", "4"])
@@ -96,8 +97,66 @@ def fmt(v, nd=2):
     return str(v)
 
 
+def ssd_roundtrip(adapter, ids, case, ctx, n):
+    """Save prompt state before reference decode; release it before cold read."""
+    import mlx.core as mx
+
+    path = ROOT / "kv_cache" / f"roundtrip-{os.getpid()}.kv"
+    snap = tm.Snapshot()
+    try:
+        p = adapter.prefill(ids, progress=True)
+        prefill_tel = snap.finish()
+        save_tel = tm.Snapshot()
+        saved = adapter.save_kv(path)
+        save_tel = save_tel.finish()
+        warm = adapter.decode(n, stop_at_eos=False)
+        adapter.reset()
+        mx.clear_cache()
+        tm.mlx_reset_peak()
+        load_tel = tm.Snapshot()
+        loaded = adapter.load_kv(path)
+        reload_decode = adapter.decode(n, stop_at_eos=False)
+        telemetry = load_tel.finish()
+        text = adapter.tokenizer.decode(reload_decode["tokens"], skip_special_tokens=False)
+        identical = warm["tokens"] == reload_decode["tokens"]
+        exact = saved["payload_sha256"] == loaded["payload_sha256"]
+        ttft = loaded["seconds"] + reload_decode["first_decode_s"]
+        rec = {
+            "type": "ssd_roundtrip",
+            "target_tokens": ctx,
+            "prompt_tokens": len(ids),
+            "kv_bits": adapter.kv_bits,
+            "prefill_s": p["prefill_s"],
+            "ttft_s": p["prefill_s"],
+            "warm_decode_tok_s": warm["decode_tok_s"],
+            "save": saved,
+            "load": loaded,
+            "reloaded_ttft_s": ttft,
+            "speedup": p["prefill_s"] / ttft,
+            "reloaded_decode_tok_s": reload_decode["decode_tok_s"],
+            "byte_exact": exact,
+            "token_identical": identical,
+            "warm_tokens": warm["tokens"],
+            "reloaded_tokens": reload_decode["tokens"],
+            "needle": grade(case, text),
+            "text": text,
+            "prefill_telemetry": prefill_tel,
+            "save_telemetry": save_tel,
+            "reload_telemetry": telemetry,
+            "ttft_definition": "load + first new decode; pending prefill token restored",
+        }
+        if not exact or not identical:
+            raise RuntimeError(f"SSD correctness gate failed: {rec}")
+        return rec
+    finally:
+        adapter.reset()
+        path.unlink(missing_ok=True)
+
+
 def main(argv=None):
     a = parse_args(argv)
+    if a.ssd_roundtrip and (a.engine != "inkling-kv" or a.decode_tokens < 2):
+        raise ValueError("--ssd-roundtrip requires inkling-kv and at least two decode tokens")
     kv_bits = None if a.kv_bits == "none" else int(a.kv_bits)
     out_dir = Path(a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -234,7 +293,7 @@ def main(argv=None):
                     emit({"type": "golden_summary", "passed": passed, "total": len(results)})
 
             # ------------------------------------------------------- needle / context
-            if a.needle:
+            if a.needle or a.ssd_roundtrip:
                 tok = adapter.tokenizer
 
                 def count(s: str, tok=tok) -> int:
@@ -251,6 +310,18 @@ def main(argv=None):
                     if with_mlx:
                         tm.mlx_reset_peak()
                     snap = tm.Snapshot()
+                    if a.ssd_roundtrip:
+                        rec = ssd_roundtrip(adapter, ids, case, ctx, a.decode_tokens)
+                        rows.append(emit(rec))
+                        print(
+                            f"    SSD load {rec['load']['seconds']:.3f}s "
+                            f"({rec['load']['gbps']:.2f} GB/s), "
+                            f"reloaded TTFT {rec['reloaded_ttft_s']:.3f}s, "
+                            f"identical={rec['token_identical']}, "
+                            f"recall={rec['needle']['hits']}/{rec['needle']['n']}",
+                            flush=True,
+                        )
+                        continue
                     r = adapter.generate(
                         ids,
                         a.decode_tokens,
@@ -305,6 +376,21 @@ def main(argv=None):
                 f"{r['needle']['hits']}/{r['needle']['n']} | {fmt(tel.get('metal_peak_gb'))} | "
                 f"{fmt(tel.get('server_rss_gb', tel['rss_gb']))} | {tel['vm'].get('swapouts')} | "
                 f"{tel['vm'].get('compressions')} |"
+            )
+    ssd_rows = [r for r in rows if r.get("type") == "ssd_roundtrip"]
+    if ssd_rows:
+        print(
+            "\n| KV | target | GiB | save s | cold load s | GB/s | "
+            "reload TTFT s | speedup | identical | recall |"
+        )
+        print("|---|---|---|---|---|---|---|---|---|---|")
+        for r in ssd_rows:
+            print(
+                f"| {r['kv_bits'] or 'bf16'} | {r['target_tokens']} | "
+                f"{r['save']['file_gib']:.3f} | {r['save']['seconds']:.3f} | "
+                f"{r['load']['seconds']:.3f} | {r['load']['gbps']:.2f} | "
+                f"{r['reloaded_ttft_s']:.3f} | {r['speedup']:.1f}x | "
+                f"{r['token_identical']} | {r['needle']['hits']}/{r['needle']['n']} |"
             )
     print(f"\nJSONL: {out_path}")
 

@@ -1,6 +1,6 @@
 # STATUS: inkling-1m-kv
 
-**Current phase:** Phase 2 split KV and verification complete (2026-12-11). Fused attention / 256K remain follow-up work.
+**Current phase:** Phase 3A SSD persistence and six cold roundtrips complete (2026-12-11). Fused attention / 256K remain follow-up work.
 
 ## Machine
 - Apple M5 Pro, 48 GB unified memory, macOS 27.2.1 arm64
@@ -117,3 +117,54 @@ flag. Reproduce using `uv run python -m bench.run --engine inkling-kv --needle
 --contexts 4096,32768 --decode-tokens 256`, then `--contexts 131072
 --mask-budget-gb 1.5`; repeat with `--kv-bits 8`. Golden: add `--golden`.
 Storage tests: `uv run python -m unittest discover -s tests` (take GPU lock first).
+
+## Phase 3A: cold SSD roundtrips (2026-12-11)
+
+Implemented the versioned, 16 KiB-aligned snapshot format in `inkling_kv/ssd_cache.py`,
+adapter save/load, and `bench.run --ssd-roundtrip`. Complete state includes all 48
+visits: global BF16/quantized tuples, physical sliding rings, conv states, exact
+logical offsets, spare capacity and pending greedy token. Both paths require
+F_NOCACHE; writes full-fsync and atomically replace. Identity and tensor/payload
+integrity gates reject mismatches, corruption and truncation with typed errors.
+See `inkling_kv/SSD_FORMAT.md` for the format and timing definitions.
+
+| KV | target | prompt tokens | cold TTFT s | save s | GiB | cold load s | GB/s | reload TTFT s | speedup | reload tok/s | exact / identical / recall |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| BF16 | 4K | 4,028 | 5.41 | 0.409 | 0.316 | 0.329 | 1.03 | 0.410 | 13.2x | 28.67 | pass / pass / 4/4 |
+| BF16 | 32K | 32,707 | 48.41 | 1.041 | 1.191 | 1.049 | 1.22 | 1.137 | 42.6x | 24.97 | pass / pass / 4/4 |
+| BF16 | 128K | 130,993 | 341.06 | 3.245 | 4.191 | 3.593 | 1.25 | 3.954 | 86.3x | 15.92 | pass / pass / 4/4 |
+| 8 | 4K | 4,028 | 5.49 | 0.325 | 0.244 | 0.267 | 0.98 | 0.345 | 15.9x | 28.42 | pass / pass / 4/4 |
+| 8 | 32K | 32,707 | 56.92 | 0.721 | 0.709 | 0.652 | 1.17 | 0.738 | 77.1x | 26.22 | pass / pass / 4/4 |
+| 8 | 128K | 130,993 | 416.96 | 1.825 | 2.302 | 1.969 | 1.26 | 2.092 | 199.3x | 19.73 | pass / pass / 4/4 |
+
+All six cases pass byte-exact KV SHA-256 and 256/256 greedy token identity.
+All use the pinned model/revision, recommended MLX wired limit, exclusive GPU
+lock, 1.5 GiB mask budget, and kernel warmup. Empty-cache TTFT excludes model
+weight loading. Reload TTFT conservatively includes computing a new token
+after restoring the already-computed prefill token. No warm/mmap readings are
+mixed into these cold F_NOCACHE results. Effective GB/s includes verification
+and MLX reconstruction and falls well below the ~12 GB/s raw SSD ceiling.
+
+| KV | target | prefill Metal peak GiB | reload Metal peak GiB | reload RSS GiB | process peak RSS GiB | prefill / save / reload swapouts | reload compressions |
+|---|---|---|---|---|---|---|---|
+| BF16 | 4K | 24.571 | 16.624 | 16.659 | 16.659 | 0 / 0 / 0 | 0 |
+| BF16 | 32K | 26.398 | 17.502 | 17.622 | 17.622 | 0 / 0 / 0 | 0 |
+| BF16 | 128K | 29.348 | 20.501 | 20.811 | 20.811 | 0 / 0 / 0 | 0 |
+| 8 | 4K | 24.499 | 16.552 | 16.422 | 16.633 | 0 / 0 / 0 | 0 |
+| 8 | 32K | 28.262 | 17.023 | 16.954 | 16.954 | 0 / 0 / 0 | 0 |
+| 8 | 128K | 29.843 | 18.634 | 18.795 | 18.795 | 0 / 0 / 0 | 0 |
+
+Read CPU staging is bounded by one tensor (~258 MiB at 128K BF16), rather
+than an additional whole 4.19 GiB snapshot. Peak RSS includes earlier prefill;
+VM deltas include other machine activity. Full write throughput, all memory
+counters, tokens, hashes, configs and reproducibility headers are retained in
+`results/phase3_ssd_measurements.json` (Git LFS). Original JSONL is gitignored.
+Harness scratch `kv_cache/` is empty after completion.
+
+Validation: seven unittest methods pass, including both 48-visit dtype roundtrips,
+wrapped-ring next-step equality, conv preservation, identity mismatch, corrupted
+payload and truncated-file rejection. Ruff format/check and ty pass.
+
+Reproduce: `uv run python -m bench.run --engine inkling-kv --ssd-roundtrip
+--contexts 4096,32768,131072 --decode-tokens 256 --mask-budget-gb 1.5`;
+repeat with `--kv-bits 8`. Each process acquires the shared GPU lock.

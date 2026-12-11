@@ -317,6 +317,7 @@ class MlxAdapter(EngineAdapter):
         return {
             "tokens": tokens,
             "decode_s": dec_s,
+            "first_decode_s": times[1] - times[0] if len(times) > 1 else 0.0,
             "decode_tok_s": (k / dec_s) if k >= 1 and dec_s > 0 else None,
             "eos_index": eos_index,
         }
@@ -381,7 +382,39 @@ class InklingKVAdapter(MlxAdapter):
 
     def prefill(self, tokens, progress=False):
         self._capacity = max(getattr(self, "_capacity", 0), len(tokens) + 1024)
+        from bench.io_utils import sha256_tokens
+
+        self._prompt_sha256 = sha256_tokens(tokens)
         return super().prefill(tokens, progress=progress)
+
+    def _snapshot_identity(self):
+        return {
+            "model_repo": self.model_id,
+            "model_revision": self.revision,
+            "quantization": json.loads((self.model_path / "config.json").read_text()).get(
+                "quantization"
+            ),
+            "kv_bits": self.kv_bits,
+            "kv_group_size": self.kv_group_size,
+            "prompt_sha256": self._prompt_sha256,
+        }
+
+    def save_kv(self, path):
+        from inkling_kv.ssd_cache import save
+
+        return save(path, self.cache, self._last, self._snapshot_identity())
+
+    def load_kv(self, path, *, prompt_sha256=None):
+        from inkling_kv.ssd_cache import SnapshotMismatchError, load
+
+        if prompt_sha256 is not None:
+            self._prompt_sha256 = prompt_sha256
+        if not hasattr(self, "_prompt_sha256"):
+            raise SnapshotMismatchError("fresh-session load requires expected prompt_sha256")
+        cache, last, stats = load(path, self._snapshot_identity())
+        self.cache, self._last = cache, last
+        self._first_token = int(last.item())
+        return stats
 
     def _make_cache(self):
         from mlx_vlm.models.cache import ArraysCache, CacheList
