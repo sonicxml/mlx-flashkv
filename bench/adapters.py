@@ -177,7 +177,6 @@ class MlxAdapter(EngineAdapter):
         self.layer_indices = list(tc.layer_indices)
         self.visit_is_sliding = [tc.layer_is_sliding(i) for i in self.layer_indices]
         return {
-            "model_path": str(path),
             "mlx_wired_limit_gb": round(wired_bytes / GB, 2) if wired_bytes else None,
             "load_s": round(load_s, 2),
             "quantization": cfg.get("quantization"),
@@ -587,7 +586,7 @@ class OmlxAdapter(EngineAdapter):
         model: str,
         *,
         revision: str | None = None,
-        omlx_bin: str = "omlx",
+        omlx_bin: str | None = None,
         model_dir: str = "~/.omlx-bench/models",
         model_name: str = "inkling-2-mini",
         reasoning_effort: str = "none",
@@ -596,7 +595,7 @@ class OmlxAdapter(EngineAdapter):
     ):
         self.model_id = model
         self.revision = revision
-        self.omlx_bin = os.path.expanduser(omlx_bin)
+        self.omlx_bin = os.path.expanduser(omlx_bin or os.environ.get("OMLX_BIN", "omlx"))
         self.model_dir = Path(os.path.expanduser(model_dir))
         self.model_name = model_name
         self.reasoning_effort = reasoning_effort

@@ -180,7 +180,6 @@ def package_versions() -> dict[str, str | None]:
 
 def machine_info(include_mlx: bool = True) -> dict[str, Any]:
     info: dict[str, Any] = {
-        "hostname": platform.node(),
         "os": f"macOS {platform.mac_ver()[0]}",
         "arch": platform.machine(),
         "cpu": sysctl("machdep.cpu.brand_string"),

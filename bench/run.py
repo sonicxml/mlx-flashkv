@@ -131,6 +131,14 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
+def report_config(args: argparse.Namespace) -> dict:
+    """Keep reproducible settings without publishing local filesystem paths."""
+    config = {k: v for k, v in vars(args).items() if k not in {"golden_file", "out_dir"}}
+    if Path(args.model).exists():
+        config["model"] = "<local-model>"
+    return config
+
+
 def fmt(v, nd=2):
     if v is None:
         return "-"
@@ -169,12 +177,13 @@ def main(argv=None):
             return rec
 
         with_mlx = a.engine != "omlx"
+        config = report_config(a)
         header = {
             "type": "header",
             "engine": a.engine,
-            "model": a.model,
+            "model": config["model"],
             "revision": a.revision,
-            "config": {k: v for k, v in vars(a).items()},
+            "config": config,
             **tm.git_info(ROOT),
             "machine": tm.machine_info(include_mlx=with_mlx),
         }
@@ -278,7 +287,7 @@ def main(argv=None):
                             {
                                 "created": dt.datetime.now().astimezone().isoformat(),
                                 "engine": a.engine,
-                                "model": a.model,
+                                "model": config["model"],
                                 "revision": a.revision,
                                 "kv_bits": a.kv_bits,
                                 "reasoning_effort": a.reasoning_effort,

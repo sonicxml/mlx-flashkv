@@ -160,3 +160,21 @@ class BenchTests(unittest.TestCase):
             a.close()
             client.close.assert_called_once()
             self.assertFalse(a._settings_path.exists())
+
+    def test_portable_report_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = run.parse_args(["--model", tmp, "--out-dir", tmp, "--golden-file", tmp])
+            config = run.report_config(args)
+            self.assertNotIn(tmp, str(config))
+            self.assertEqual(config["model"], "<local-model>")
+        self.assertEqual(run.report_config(run.parse_args([]))["model"], run.DEFAULT_MODEL)
+        self.assertNotIn("hostname", telemetry.machine_info(include_mlx=False))
+
+    def test_omlx_executable_override(self):
+        import os
+
+        from bench.adapters import OmlxAdapter
+
+        with patch.dict(os.environ, {"OMLX_BIN": "custom-omlx"}):
+            self.assertEqual(OmlxAdapter("test").omlx_bin, "custom-omlx")
+            self.assertEqual(OmlxAdapter("test", omlx_bin="explicit").omlx_bin, "explicit")
