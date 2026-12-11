@@ -1,6 +1,7 @@
 """Generic aligned tensor-slab reads; no model or MLX dependencies."""
 
 import contextlib
+import fcntl
 import hashlib
 import mmap
 import os
@@ -10,6 +11,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 PAGE_ALIGNMENT = 16384
+F_NOCACHE = 48  # macOS <sys/fcntl.h>
+F_FULLFSYNC = 51
+
+
+def set_nocache(fd: int) -> None:
+    fcntl.fcntl(fd, F_NOCACHE, 1)
 
 
 @dataclass(frozen=True)

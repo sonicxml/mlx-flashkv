@@ -15,13 +15,10 @@ import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-F_NOCACHE = 48  # <sys/fcntl.h> on macOS
-F_FULLFSYNC = 51
+from inkling_kv.slab_io import F_FULLFSYNC
+from inkling_kv.slab_io import set_nocache as _set_nocache
+
 DEFAULT_BLOCK = 64 * 1024 * 1024  # 64 MiB
-
-
-def _set_nocache(fd: int) -> None:
-    fcntl.fcntl(fd, F_NOCACHE, 1)
 
 
 def write_uncached(

@@ -18,11 +18,11 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from bench.io_utils import F_FULLFSYNC, _set_nocache
 from inkling_kv.cache import GlobalKVCache, GlobalQuantizedKVCache, SlidingRingKVCache
-from inkling_kv.slab_io import ReadConfig, read_slab, reader_pool
+from inkling_kv.slab_io import F_FULLFSYNC, PAGE_ALIGNMENT, ReadConfig, read_slab, reader_pool
+from inkling_kv.slab_io import set_nocache as _set_nocache
 
-ALIGN = 16384
+ALIGN = PAGE_ALIGNMENT
 HEADER_SIZE = 1024 * 1024
 MAGIC = b"INKKV001"
 
@@ -260,6 +260,46 @@ def _validate_manifest(header: dict) -> None:
         raise SnapshotIntegrityError("unexpected tensors in manifest")
 
 
+def read_header(f, identity: dict | None = None) -> tuple[dict, int]:
+    """Read and validate the bounded v1 header of an open snapshot."""
+    try:
+        prefix = f.read(16)
+        if len(prefix) != 16 or prefix[:8] != MAGIC:
+            raise SnapshotIntegrityError("invalid snapshot magic or truncated prefix")
+        length = struct.unpack("<Q", prefix[8:])[0]
+        if length > HEADER_SIZE - 16:
+            raise SnapshotIntegrityError("invalid header length")
+        encoded = f.read(length)
+        if len(encoded) != length:
+            raise SnapshotIntegrityError("truncated header")
+        header = json.loads(encoded)
+        if (
+            not isinstance(header, dict)
+            or not _integer(header["version"])
+            or header["version"] != 1
+        ):
+            raise SnapshotMismatchError("unsupported snapshot version")
+        for key, value in (identity or {}).items():
+            if key not in header or header[key] != value:
+                raise SnapshotMismatchError(f"snapshot {key} mismatch")
+        if not _integer(header["file_size"]) or os.fstat(f.fileno()).st_size != header["file_size"]:
+            raise SnapshotIntegrityError("truncated snapshot or trailing bytes")
+        _validate_manifest(header)
+        return header, length
+    except SnapshotError:
+        raise
+    except (
+        KeyError,
+        TypeError,
+        AttributeError,
+        ValueError,
+        OverflowError,
+        RecursionError,
+        struct.error,
+    ) as e:
+        raise SnapshotIntegrityError(f"malformed snapshot: {e}") from e
+
+
 def load(path, identity, *, verify=True, config=None):
     """Restore state; validate identity/layout and optionally both v1 SHA checks."""
     from mlx_vlm.models.cache import ArraysCache, CacheList
@@ -277,31 +317,7 @@ def load(path, identity, *, verify=True, config=None):
     try:
         with open(path, "rb", buffering=0) as f, reader_pool(config) as pool:
             _set_nocache(f.fileno())
-            prefix = f.read(16)
-            if len(prefix) != 16 or prefix[:8] != MAGIC:
-                raise SnapshotIntegrityError("invalid snapshot magic or truncated prefix")
-            length = struct.unpack("<Q", prefix[8:])[0]
-            if length > HEADER_SIZE - 16:
-                raise SnapshotIntegrityError("invalid header length")
-            encoded = f.read(length)
-            if len(encoded) != length:
-                raise SnapshotIntegrityError("truncated header")
-            header = json.loads(encoded)
-            if (
-                not isinstance(header, dict)
-                or not _integer(header["version"])
-                or header["version"] != 1
-            ):
-                raise SnapshotMismatchError("unsupported snapshot version")
-            for key, value in identity.items():
-                if key not in header or header[key] != value:
-                    raise SnapshotMismatchError(f"snapshot {key} mismatch")
-            if (
-                not _integer(header["file_size"])
-                or os.fstat(f.fileno()).st_size != header["file_size"]
-            ):
-                raise SnapshotIntegrityError("truncated snapshot or trailing bytes")
-            _validate_manifest(header)
+            header, length = read_header(f, identity)
             phases["open_and_header_s"] = time.perf_counter() - t0
             arrays = {}
             payload = hashlib.sha256() if verify else None

@@ -1,19 +1,16 @@
 """Cold raw-read sweep over every tensor in a saved v1 snapshot."""
 
-import json
-import struct
 import time
 
-from bench.io_utils import _set_nocache
-from inkling_kv.slab_io import ReadConfig, read_slab, reader_pool
+from inkling_kv.slab_io import ReadConfig, read_slab, reader_pool, set_nocache
+from inkling_kv.ssd_cache import read_header
 
 
 def sweep(path, repeats=2):
     records = []
     with open(path, "rb", buffering=0) as f:
-        _set_nocache(f.fileno())
-        f.seek(8)
-        header = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
+        set_nocache(f.fileno())
+        header, _ = read_header(f)
         payload_bytes = sum(item["byte_length"] for item in header["tensors"])
         for threads in (1, 2, 4, 8):
             for chunk_mib in (1, 4, 8, 16):
