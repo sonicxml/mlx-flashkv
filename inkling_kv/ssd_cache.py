@@ -139,6 +139,7 @@ def load(path, identity):
     from mlx_vlm.models.cache import ArraysCache, CacheList
 
     t0 = time.perf_counter()
+    phases = dict(open_and_header_s=0.0, raw_read_s=0.0, verify_s=0.0, mlx_convert_s=0.0)
     try:
         with open(path, "rb", buffering=0) as f:
             _set_nocache(f.fileno())
@@ -156,6 +157,7 @@ def load(path, identity):
                     raise SnapshotMismatchError(f"snapshot {key} mismatch")
             if os.fstat(f.fileno()).st_size != header["file_size"]:
                 raise SnapshotIntegrityError("truncated snapshot or trailing bytes")
+            phases["open_and_header_s"] = time.perf_counter() - t0
             arrays = {}
             payload = hashlib.sha256()
             end = HEADER_SIZE
@@ -171,6 +173,7 @@ def load(path, identity):
                     or item["name"] in arrays
                 ):
                     raise SnapshotIntegrityError("invalid tensor manifest")
+                phase_start = time.perf_counter()
                 f.seek(pos)
                 raw = bytearray(size)
                 view = memoryview(raw)
@@ -180,13 +183,18 @@ def load(path, identity):
                     if not n:
                         raise SnapshotIntegrityError("truncated tensor")
                     done += n
+                phases["raw_read_s"] += time.perf_counter() - phase_start
+                phase_start = time.perf_counter()
                 if hashlib.sha256(raw).hexdigest() != item["sha256"]:
                     raise SnapshotIntegrityError(f"corrupted tensor {item['name']}")
                 payload.update(raw)
+                phases["verify_s"] += time.perf_counter() - phase_start
+                phase_start = time.perf_counter()
                 a = mx.array(np.frombuffer(raw, dtype=npdtype).reshape(item["shape"]))
                 if dtype == mx.bfloat16:
                     a = a.view(mx.bfloat16)
                 mx.eval(a)
+                phases["mlx_convert_s"] += time.perf_counter() - phase_start
                 arrays[item["name"]] = a
                 end = pos + size
                 del view, raw
@@ -218,7 +226,15 @@ def load(path, identity):
                 for j, present in enumerate(visit["conv"])
             ]
             cache.append(CacheList(kv, conv))
-        return cache, arrays["pending_token"], _stats(header, time.perf_counter() - t0)
+        stats = _stats(header, time.perf_counter() - t0)
+        phases["total_load_s"] = stats["seconds"]
+        payload_bytes = sum(item["byte_length"] for item in header["tensors"])
+        stats.update(phases=phases, payload_bytes=payload_bytes)
+        stats["phase_gbps"] = {
+            key: payload_bytes / seconds / 1e9 if seconds else None
+            for key, seconds in phases.items()
+        }
+        return cache, arrays["pending_token"], stats
     except SnapshotError:
         raise
     except (KeyError, TypeError, AttributeError, ValueError, struct.error) as e:
