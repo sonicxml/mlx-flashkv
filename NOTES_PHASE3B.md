@@ -122,3 +122,32 @@ BF16 roof is 24.65 TFLOP/s (best of ten warmed 4096-square MLX GEMMs,
 for M5 Pro. Logical KV throughput counts the prefix once per call, including
 8-bit metadata. Cache reuse and repeated loads prevent inferring actual
 DRAM traffic from this number. See the report for per-shape samples.
+
+## Phase 3B.2 implementation notes
+
+The M5 path uses Metal Performance Primitives with the cooperative tensor
+layout of the installed MLX Metal 4 headers. Each SIMD group handles
+16 rows of one query head, with lanes covering two rows by four channels
+in each 16×16 fragment. Four groups use the same chronological key bounds.
+The common prefix ends on a 32-key boundary before the first query's
+1,024-distance band. Its separate dispatch keeps bounds checks and bias
+loads out of the long loop. Passing 128 numerator floats, max, denominator
+and two alignment floats per query/head preserves the online reduction.
+The second dispatch clips future tiles, reads a fixed BF16 projected band
+and accounts for a zero-value sink exactly once. The first sliding chunk
+can have transposed K/V, so only the bounded sliding views are compacted.
+The g17 path reads global slabs with capacity strides in both formats.
+
+Unlike the earlier kernel, the packed path decodes four adjacent bytes in
+registers per lane. Explicitly staging shared tiles and keeping the whole
+query in registers both lost time in the early 32K screens. Small unrolled
+query loads and a barrier halfway through the value channels improved
+throughput in the selected variant. The fused expert reducer disables
+multiply-add contraction to match the upstream rounded products. The
+expert projections and routing stay with the pinned model. No profiling
+barriers run in production.
+
+The Q=1,024 scratch bound includes a 48 MiB band, 12.375 MiB carry and
+6 MiB output. It depends on chunk size and stays constant with history.
+For exact timings and the still-failing greedy gate see
+[Phase 3B.2](STATUS.md#phase-3b2--long-context-prefill).

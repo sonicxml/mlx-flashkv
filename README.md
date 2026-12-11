@@ -1,6 +1,6 @@
 # mlx-flashkv
 
-**Persist an MLX key/value cache on NVMe and resume generation without replaying the prompt.** This MLX extension and benchmark harness targets one million tokens on a single 48 GB Apple Silicon Mac. The experimental global attention kernel reached **262,061 tokens on Inkling 2 Mini**. The 256K prefill triggered system swapouts. The longest clean 8-bit run remains 128K.
+**Persist an MLX key/value cache on NVMe and resume generation without replaying the prompt.** This MLX extension and benchmark harness targets one million tokens on a single 48 GB Apple Silicon Mac. The experimental [M5 prefill path](results/phase3b_prefill_opt.json) reached **262,061 tokens on Inkling 2 Mini** in 554.05 seconds with 4/4 recall and zero system swapouts.
 
 At 130,993 tokens, the [8-bit run](results/phase3_ssd_io_opt.json) spent **410.43 s** processing the prompt. Reading and verifying the 2.302 GiB snapshot took **0.874 s**. Including the first newly computed token brought resume time to **1.138 s**.
 
@@ -16,13 +16,15 @@ Two decisions shape the restore path. First, instead of a buffered `mx.load()` o
 
 1. **Split KV cache · implemented.** Inkling 2 Mini reuses weights across layer visits. Each visit needs independent state. The [cache](inkling_kv/cache.py) preallocates full-history slabs for 8 global visits and keeps 40 sliding visits in fixed 1,024-row BF16 rings. Global KV can use BF16 or affine 8-bit values with a BF16 scale and bias per 64 values. The [adapter](bench/adapters.py) sets and restores the Metal wired limit and clears unused allocator memory after prefill.
 2. **SSD snapshots · implemented.** The generic [slab reader](inkling_kv/slab_io.py) uses `F_NOCACHE` and parallel `os.preadv` into page-aligned anonymous memory. By default, per-tensor and whole-payload SHA-256 checks overlap reads. The [Inkling snapshot layer](inkling_kv/ssd_cache.py) restores the physical rings, global allocations, convolution state, logical positions and pending token. Saves sync a temporary file before atomically replacing the destination. See the [v1 format](inkling_kv/SSD_FORMAT.md).
-3. **Fused Metal attention · experimental.** The [Metal kernels](inkling_kv/fused_attention.py) compute relative bias and the query-dependent sink while streaming BF16 or packed 8-bit global KV. Sliding layers keep their bounded reference path. Add `--attention fused` to an `inkling-kv` run. Reference stays the default because fused passed 8/10 greedy goldens.
+3. **Fused Metal attention · experimental.** The [Metal kernels](inkling_kv/fused_attention.py) compute relative bias and the query-dependent sink while streaming BF16 or packed 8-bit global KV. On M5, [prefill](inkling_kv/prefill.py) also fuses sliding attention and [expert reduction](inkling_kv/experts.py). Add `--attention fused` to an `inkling-kv` run. Reference stays the default because fused passed 9/10 greedy goldens.
 
 The project handles one sequence at a time. It uses MLX for execution, mlx-vlm for model loading and forward passes, and a Transformers tokenizer. It provides cache management and benchmarking, with no serving or request scheduling layer.
 
 ## Measured results
 
-[Phase 3B measurements](results/phase3b_fused_attention.json) extend cold reload to 256K. The 8-bit run took **1,151.36 s** to prefill, peaked at **24.74 GiB** Metal and decoded at **15.96 tokens/s**. Verified restore took **1.625 s** at 2.92 GB/s and resumed in **1.850 s**. Both reload modes were byte-exact, matched 256/256 tokens and recalled 4/4 with zero reload swapouts. Prefill recorded **39,589 system swapouts**. See [the scaling table and gate details](STATUS.md#phase-3b-experimental-fused-global-attention).
+The [optimized prefill measurements](STATUS.md#phase-3b2--long-context-prefill) cover both formats through 128K and packed KV at 256K, with 256 generated tokens each. At 256K the new run used **24.73 GiB** peak Metal and decoded at **17.36 tokens/s**.
+
+The earlier [Phase 3B measurements](results/phase3b_fused_attention.json) extend cold reload to 256K. The 8-bit run took **1,151.36 s** to prefill, peaked at **24.74 GiB** Metal and decoded at **15.96 tokens/s**. Verified restore took **1.625 s** at 2.92 GB/s and resumed in **1.850 s**. Both reload modes were byte-exact, matched 256/256 tokens and recalled 4/4 with zero reload swapouts. Prefill recorded **39,589 system swapouts**. See [the scaling table and gate details](STATUS.md#phase-3b-experimental-fused-global-attention).
 
 The earlier [reference cold SSD runs](results/phase3_ssd_io_opt.json) used an Apple M5 Pro with 48 GB unified memory, macOS 27.2.1 arm64, Python 3.12.16, MLX 0.32.5 and mlx-vlm 0.8.4.
 
@@ -128,7 +130,7 @@ For additional options run `uv run python -m bench.run --help`. The optional oML
 
 ## Limitations and roadmap
 
-**Global attention still takes quadratic prefill time.** Fused mode uses fixed 1,024-token auto chunks and ignores the global mask budget. At 128K the fused 8-bit run reduced peak Metal from about 29.8 to 22.61 GiB and took 394.51 s. BF16 prefill slowed to 375.51 s. Single-layer tests reached 512K and 1M. Full-model runs at those lengths are pending a clean 256K prefill.
+**Global attention still takes quadratic prefill time.** Fused mode uses fixed 1,024-token auto chunks and ignores the global mask budget. At 128K fused 8-bit took 201.93 s at 22.60 GiB peak Metal. BF16 took 177.14 s at 24.49 GiB. The packed 512K projection is 28.5 minutes. At 1M, estimated peak Metal is 37.48 GiB against a 37.44 GiB recommended working set. Full-model runs stop at 256K.
 
 **The 1M estimate covers global KV only.** At [17 KiB per token](SPEC.md), one million tokens need 17.4 GB of 8-bit global KV including scales and biases. At the roughly 10–11.4 GB/s seen in the 128K raw read sweep, the data transfer alone would take about 1.5–2 seconds. This extrapolation excludes verification, other session state and decode. Neither a 1M prefill nor a 1M restore has been demonstrated.
 

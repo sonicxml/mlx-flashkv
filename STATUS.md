@@ -346,3 +346,98 @@ BF16 and 3.68% for 8-bit. EOS-aware rates fell 1.34% and 2.08% respectively.
 These samples check the default path only. The later 340bf7c commit
 adds the long probe and tests and drops the premature final progress line.
 The TTFT timer already waited for the logits and all cache writes.
+
+## Phase 3B.2 — Long-context prefill
+
+The [synchronized profile](NOTES_PHASE3B.md#profile--phase-3b2-before-optimization)
+covers every chunk of all four 32K/128K baseline prompts. Global attention
+accounted for 51–53% at 128K. The 40 sliding visits spent about 26 seconds
+on masks and concatenation alone. The
+[consolidated report](results/phase3b_prefill_opt.json) records timings,
+per-call samples, generated tokens, telemetry and verification.
+
+On M5, `--attention fused` now selects 64×32 Metal tensor tiles, four
+SIMD groups per threadgroup and direct four-byte affine unpacking. One
+kernel streams complete global tiles common to every query. The other
+continues the FP32 reduction over the biased tail and the sink. Sliding
+visits only run the latter, clipped to the 1,024-token window. No dense
+history mask or unpacked prefix is built. A separate reduction gathers
+sorted expert rows directly into a weighted FP32 sum. The unchanged
+1,024-token auto chunk allows a 2 GiB buffer reuse budget between chunks.
+A 2,048-token screen saved 0.29 s on 8,118 tokens but raised peak Metal
+by 3.17 GiB. The buffer cache is cleared before decode. No oMLX dependency.
+
+### Isolated global prefill
+
+Q=1,024. Median of five synchronized calls after warm-up. Rates count
+causally visible QK and PV work. Effective GB/s counts the logical KV
+prefix once, including packed metadata. The empirical dense BF16 peak
+was 24.65 TFLOP/s. Apple rates M5 Pro at up to 307 GB/s. See the profile
+for sources and scope.
+
+| S | KV | ms before → after | Speedup | TFLOP/s | Effective GB/s |
+|---|---|---:|---:|---:|---:|
+| 32K | BF16 | 79.28 → 24.89 | 3.19× | 5.12 → 16.31 | 1.69 → 5.39 |
+| 128K | BF16 | 329.93 → 97.81 | 3.37× | 4.98 → 16.80 | 1.63 → 5.49 |
+| 256K | BF16 | 752.15 → 200.42 | 3.75× | 4.38 → 16.43 | 1.43 → 5.36 |
+| 32K | 8-bit | 85.83 → 37.36 | 2.30× | 4.73 → 10.86 | 0.83 → 1.91 |
+| 128K | 8-bit | 351.55 → 155.82 | 2.26× | 4.67 → 10.54 | 0.81 → 1.83 |
+| 256K | 8-bit | 800.19 → 321.61 | 2.49× | 4.11 → 10.24 | 0.71 → 1.77 |
+
+The Q=1,024 path uses 69,599,500 bytes of peak scratch above live inputs,
+including the output, bias band and aligned partials, up from 6,291,460.
+The same byte count at 4,096, 32,768, 131,072 and 262,144 keys in both
+formats confirms fixed workspace at fixed Q. Decode still uses 6,395,908
+bytes in the two test lengths. The original SIMD path remains available
+on earlier GPUs.
+
+### Full-model results
+
+Historical results shipped with f150380 (measured at aa79b94) → a83ffe6.
+One warmed trial per row with fixed 256-token generation. Actual prompt
+lengths were 32,707, 130,993 and 262,061. RSS and system swapout counts
+cover generation for the new runs. The earlier 256K snapshot row sampled
+at prefill end. The previous BF16 128K and packed 256K runs had swap
+activity, so these observations include differences in memory pressure.
+
+| Context | KV | TTFT s | Speedup | Prefill tok/s | Decode tok/s | Peak Metal GiB | RSS GiB | Swapouts | Recall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32K | BF16 | 55.00 → 34.44 | 1.60× | 594.7 → 949.8 | 24.87 → 27.58 | 21.50 → 21.49 | 16.54 → 16.18 | 0 → 0 | 4/4 → 4/4 |
+| 32K | 8-bit | 53.49 → 36.03 | 1.48× | 611.5 → 907.8 | 25.31 → 27.99 | 21.15 → 21.01 | 16.54 → 16.54 | 0 → 0 | 4/4 → 4/4 |
+| 128K | BF16 | 375.51 → 177.14 | 2.12× | 348.8 → 739.5 | 18.35 → 21.30 | 24.50 → 24.49 | 16.65 → 16.37 | 1,172 → 0 | 4/4 → 4/4 |
+| 128K | 8-bit | 394.51 → 201.93 | 1.95× | 332.0 → 648.7 | 19.82 → 22.14 | 22.61 → 22.60 | 16.64 → 16.65 | 0 → 0 | 4/4 → 4/4 |
+| 256K | 8-bit | 1151.36 → 554.05 | 2.08× | 227.6 → 473.0 | 15.96 → 17.36 | 24.74 → 24.73 | 16.15 → 17.12 | 39,589 → 0 | 4/4 → 4/4 |
+
+Reproduce with `uv run python -m bench.run --engine inkling-kv --attention
+fused --needle --contexts 32768,131072 --decode-tokens 256`. For packed KV
+add `--kv-bits 8` and include 262144 in the context list.
+
+Fitting T(N) = aN + bN² through the last two packed timings gives **28.49
+minutes at 512K** and **97.01 minutes at 1M**. Adding 17 KiB per extra token
+to the 256K peak yields 28.98 and 37.48 GiB. The 1M estimate exceeds the
+37.44 GiB recommended working set before any margin. The 256K trial took
+9.23 minutes and 512K projects above 20 minutes, so neither larger full
+model ran.
+
+### Verification
+
+Reference remains the default. The independent greedy gate moved from
+8/10 to **9/10 fused**, still a failure. Code-fizzbuzz now matches.
+Code-sql still diverges at zero-based index 37. Identical-prefix replay
+gave reference token 166910 over 196980 by 0.017000 and fused token
+196980 over 166910 by 0.083284. The prior fused margin was 0.062157.
+
+Reference passed 10/10 in integration. Both reference and fused 4K
+roundtrips in both formats passed the forced-stop audit and both reload
+modes, with byte-exact caches, 256/256 tokens, 4/4 recall and zero swapouts.
+The default-path comparison of f150380 and a83ffe6 passed with two valid
+alternating pairs and no noise flags. Reference fixed-length decode
+changed by +0.43% BF16 and +0.25% packed. EOS-aware decode changed by
++0.12% and −0.03%. The reported long fused gains are separate measurements.
+
+A second synchronized 32K profile measured BF16 / packed global attention
+at 3.80 / 5.33 s and sliding attention at 2.39 / 2.33 s. MoE took
+15.83 / 14.90 s and residual work took 10.28 / 10.40 s. Expert reduction
+alone improved in isolation, but whole MoE timing did not consistently
+improve. Prioritize expert projection throughput and loop-state traffic
+at 32K, then packed prefix reuse as contexts grow.
