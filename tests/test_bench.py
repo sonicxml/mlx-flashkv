@@ -130,3 +130,16 @@ class BenchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "reset"):
             roundtrip(adapter, [], None, 4096, 256, threads=1, chunk_mib=1, do_sweep=False)
         self.assertFalse(adapter.save_kv.call_args.args[0].parent.exists())
+
+    def test_uncached_short_io(self):
+        from bench.io_utils import read_uncached, write_uncached
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "file"
+            write_uncached(path, b"123")
+            with self.assertRaises(ValueError):
+                read_uncached(path, into=bytearray(1))
+            with patch("os.readv", return_value=0), self.assertRaises(EOFError):
+                read_uncached(path)
+            with patch("os.write", side_effect=[0, 3]), self.assertRaises(OSError):
+                write_uncached(path, b"123")

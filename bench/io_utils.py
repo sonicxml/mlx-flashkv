@@ -28,6 +28,8 @@ def write_uncached(
     path: str | Path, data: bytes | memoryview, block: int = DEFAULT_BLOCK, fsync: bool = True
 ) -> dict:
     """Write bytes with F_NOCACHE; returns {bytes, seconds, gbps}."""
+    if block <= 0:
+        raise ValueError("positive block size required")
     mv = memoryview(data).cast("B")
     t0 = time.perf_counter()
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
@@ -36,6 +38,8 @@ def write_uncached(
         off = 0
         while off < len(mv):
             n = os.write(fd, mv[off : off + block])
+            if not n:
+                raise OSError("short write")
             off += n
         if fsync:
             try:
@@ -52,18 +56,22 @@ def read_uncached(
     path: str | Path, block: int = DEFAULT_BLOCK, into: bytearray | None = None
 ) -> tuple[bytearray, dict]:
     """Read a whole file with F_NOCACHE into a bytearray (or `into`)."""
-    size = os.path.getsize(path)
-    buf = into if into is not None else bytearray(size)
-    mv = memoryview(buf)
+    if block <= 0:
+        raise ValueError("positive block size required")
     t0 = time.perf_counter()
     fd = os.open(path, os.O_RDONLY)
     try:
         _set_nocache(fd)
+        size = os.fstat(fd).st_size
+        buf = into if into is not None else bytearray(size)
+        if len(buf) < size:
+            raise ValueError("destination too small")
+        mv = memoryview(buf)
         off = 0
         while off < size:
             n = os.readv(fd, [mv[off : min(off + block, size)]])
             if n == 0:
-                break
+                raise EOFError("truncated file")
             off += n
     finally:
         os.close(fd)
