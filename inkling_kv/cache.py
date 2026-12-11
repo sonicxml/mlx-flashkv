@@ -44,7 +44,7 @@ class GlobalKVCache(AttentionSinkKVCache):
         _positive(capacity, "capacity")
         self.capacity = capacity
 
-    def update_and_fetch(self, keys, values):
+    def update_and_fetch(self, keys: mx.array, values: mx.array):
         _validate_update(self, keys, values)
         stop = self.offset + keys.shape[2]
         if stop > self.capacity:
@@ -79,7 +79,7 @@ class GlobalQuantizedKVCache(QuantizedKVCache):
         _positive(capacity, "capacity")
         self.capacity = capacity
 
-    def update_and_fetch(self, keys, values):
+    def update_and_fetch(self, keys: mx.array, values: mx.array):
         _validate_update(self, keys, values, self.group_size)
         if self.offset + keys.shape[2] > self.capacity:
             raise ValueError("quantized global KV capacity exceeded")
@@ -105,14 +105,14 @@ class SlidingRingKVCache(AttentionSinkKVCache):
         self.window = window
         self._fetched = None
 
-    def _ordered(self, array):
+    def _ordered(self, array: mx.array) -> mx.array:
         count = min(self.offset, self.window)
         start = (self.offset - count) % self.window
         if start + count <= self.window:
             return array[..., start : start + count, :]
         return mx.concatenate([array[..., start:, :], array[..., :start, :]], axis=2)
 
-    def update_and_fetch(self, keys, values):
+    def update_and_fetch(self, keys: mx.array, values: mx.array):
         _validate_update(self, keys, values)
         length = keys.shape[2]
         if self.keys is None:
@@ -151,6 +151,7 @@ class SlidingRingKVCache(AttentionSinkKVCache):
     def state(self):
         if self.keys is None:
             return None, None
+        assert self.values is not None
         return self._ordered(self.keys), self._ordered(self.values)
 
     @state.setter

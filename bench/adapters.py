@@ -15,6 +15,7 @@ alias for this adapter.
 from __future__ import annotations
 
 import abc
+import contextlib
 import json
 import os
 import signal
@@ -24,9 +25,17 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 
 GB = 1024**3
+
+
+class DecodeResult(TypedDict):
+    tokens: list[int]
+    decode_s: float
+    first_decode_s: float
+    decode_tok_s: float | None
+    eos_index: int | None
 
 
 @dataclass
@@ -60,7 +69,7 @@ class EngineAdapter(abc.ABC):
     def prefill(self, tokens: Sequence[int]) -> dict[str, Any]:
         raise NotImplementedError
 
-    def decode(self, n: int, stop_at_eos: bool = True) -> dict[str, Any]:
+    def decode(self, n: int, stop_at_eos: bool = True) -> DecodeResult:
         raise NotImplementedError
 
     def save_kv(self, path: str | Path) -> dict[str, Any]:
@@ -304,7 +313,7 @@ class MlxAdapter(EngineAdapter):
         """Only adapters with reversible single-token updates can look past EOS."""
         return None
 
-    def decode(self, n: int, stop_at_eos: bool = True) -> dict[str, Any]:
+    def decode(self, n: int, stop_at_eos: bool = True) -> DecodeResult:
         """Greedy decode n-1 more tokens after the prefill token (pipelined)."""
         import mlx.core as mx
 
@@ -493,7 +502,7 @@ class InklingKVAdapter(MlxAdapter):
         cache, last, stats = load(
             path, self._snapshot_identity(prompt_sha256), verify=verify, config=config
         )
-        first = int(last.item())
+        first = int(cast("int", last.item()))
         if self.lm is not None:
             self._validate_restored(cache)
             if not 0 <= first < self.lm.config.vocab_size:
@@ -648,13 +657,11 @@ class OmlxAdapter(EngineAdapter):
                 raise RuntimeError(
                     f"omlx exited early (code {self.proc.returncode}); see {self.log_path}"
                 )
-            try:
+            with contextlib.suppress(httpx.TransportError):
                 r = self.client.get(f"{self.base}/v1/models")
                 if r.status_code == 200:
                     models = [m["id"] for m in r.json().get("data", [])]
                     break
-            except Exception:
-                pass
             time.sleep(1.0)
         if models is None:
             self.close()
@@ -762,16 +769,22 @@ class OmlxAdapter(EngineAdapter):
         pass
 
     def close(self) -> None:
+        try:
+            self._stop_server()
+        finally:
+            self._restore_settings()
+
+    def _stop_server(self) -> None:
         if self.proc and self.proc.poll() is None:
             try:
                 os.killpg(self.proc.pid, signal.SIGTERM)
                 self.proc.wait(timeout=30)
-            except Exception:
-                try:
+            except (OSError, subprocess.TimeoutExpired):
+                with contextlib.suppress(ProcessLookupError):
                     os.killpg(self.proc.pid, signal.SIGKILL)
-                    self.proc.wait(timeout=10)
-                except Exception:
-                    pass
+                self.proc.wait(timeout=10)
+
+    def _restore_settings(self) -> None:
         started = self.proc is not None
         self.proc = None
         client = getattr(self, "client", None)

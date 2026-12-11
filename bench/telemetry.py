@@ -27,7 +27,7 @@ def _run(cmd: list[str], cwd: str | None = None) -> str:
         return subprocess.run(
             cmd, check=False, capture_output=True, text=True, timeout=10, cwd=cwd
         ).stdout.strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return ""
 
 
@@ -195,7 +195,7 @@ def machine_info(include_mlx: bool = True) -> dict[str, Any]:
             info["mlx_device"] = {
                 k: (round(v / GB, 2) if isinstance(v, int) and v > GB else v) for k, v in di.items()
             }
-        except Exception as e:  # pragma: no cover
+        except (RuntimeError, AttributeError) as e:  # pragma: no cover
             info["mlx_device"] = f"unavailable: {e}"
     info["packages"] = package_versions()
     return info

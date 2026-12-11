@@ -14,6 +14,7 @@ import struct
 import tempfile
 import time
 from pathlib import Path
+from typing import TypedDict
 
 import mlx.core as mx
 import numpy as np
@@ -25,6 +26,15 @@ from inkling_kv.slab_io import set_nocache as _set_nocache
 ALIGN = PAGE_ALIGNMENT
 HEADER_SIZE = 1024 * 1024
 MAGIC = b"INKKV001"
+
+
+class TensorEntry(TypedDict):
+    name: str
+    dtype: str
+    shape: list[int]
+    byte_offset: int
+    byte_length: int
+    sha256: str
 
 
 class SnapshotError(ValueError):
@@ -39,11 +49,11 @@ class SnapshotIntegrityError(SnapshotError):
     """Malformed, truncated or corrupted snapshot."""
 
 
-def _align(n):
+def _align(n: int) -> int:
     return (n + ALIGN - 1) // ALIGN * ALIGN
 
 
-def _bytes(a):
+def _bytes(a: mx.array) -> memoryview:
     mx.eval(a)
     if a.dtype == mx.bfloat16:
         a = a.view(mx.uint16)
@@ -85,7 +95,7 @@ def save(path, cache, last, identity):
             if a is not None:
                 arrays[f"{i}/conv/{j}"] = a
     header = {"version": 1, **identity, "offset": cache[0].caches[0].offset, "visits": visits}
-    manifest = []
+    manifest: list[TensorEntry] = []
     payload = hashlib.sha256()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -165,7 +175,7 @@ def _integer(n, minimum=0) -> bool:
 def _validate_manifest(header: dict) -> None:
     """Check every extent and cache relationship before allocating a slab."""
     end = HEADER_SIZE
-    tensors = {}
+    tensors: dict[str, tuple[list[int], str]] = {}
     for item in header["tensors"]:
         pos, size = item["byte_offset"], item["byte_length"]
         shape, dtype, name = item["shape"], item["dtype"], item["name"]
@@ -300,7 +310,9 @@ def read_header(f, identity: dict | None = None) -> tuple[dict, int]:
         raise SnapshotIntegrityError(f"malformed snapshot: {e}") from e
 
 
-def load(path, identity, *, verify=True, config=None):
+def load(
+    path: str | Path, identity: dict, *, verify: bool = True, config: ReadConfig | None = None
+) -> tuple[list, mx.array, dict]:
     """Restore state; validate identity/layout and optionally both v1 SHA checks."""
     from mlx_vlm.models.cache import ArraysCache, CacheList
 

@@ -58,7 +58,7 @@ class GpuLock:
             self.f.seek(0)
             self.f.truncate()
             self.f.write(
-                f"pid={os.getpid()} started={dt.datetime.now().isoformat()} "
+                f"pid={os.getpid()} started={dt.datetime.now(dt.UTC).isoformat()} "
                 f"argv={' '.join(sys.argv)}\n"
             )
             self.f.flush()
@@ -151,7 +151,7 @@ def main(argv=None):
     kv_bits = None if a.kv_bits == "none" else int(a.kv_bits)
     out_dir = Path(a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    run_id = dt.datetime.now().astimezone().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     out_path = out_dir / f"{run_id}_{a.engine}{('_' + a.tag) if a.tag else ''}.jsonl"
     rows = []
 
