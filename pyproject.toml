@@ -10,6 +10,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "hypothesis>=6.173.0",
     "ruff>=0.17.7",
     "ty>=1.4.0",
 ]

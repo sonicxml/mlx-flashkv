@@ -10,6 +10,7 @@ results/raw/
 results/logs/
 .pytest_cache/
 .ruff_cache/
+.hypothesis/
 
 # Local research and planning notes
 /NOTES_OMLX.md

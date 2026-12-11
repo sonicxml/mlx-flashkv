@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 
 import mlx.core as mx
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from mlx_vlm.models.cache import ArraysCache, CacheList
 
 from inkling_kv import GlobalKVCache, GlobalQuantizedKVCache, SlidingRingKVCache
@@ -144,6 +146,28 @@ class SSDCacheTests(unittest.TestCase):
             conv.cache = [mx.array([i, j], mx.bfloat16) if j != 2 else None for j in range(4)]
             cache.append(CacheList(kv, conv))
         return cache
+
+    @settings(max_examples=10, deadline=None)
+    @given(st.sampled_from([None, 8]), st.integers(1, 18), st.integers(0, 47), st.booleans())
+    def test_generated_snapshot(self, bits, length, visit, verify):
+        identity = {**self.identity, "kv_bits": bits}
+        cache = self.make_cache(bits)
+        x = mx.ones((1, 1, length, 64), mx.bfloat16)
+        for cl in cache:
+            cl.caches[0].update_and_fetch(x, -x)
+        original = save(self.path, cache, mx.array([length]), identity)
+        restored, last, _ = load(self.path, identity, verify=verify)
+        replay = save(self.path.with_suffix(".copy"), restored, last, identity)
+        self.assertEqual(original["payload_sha256"], replay["payload_sha256"])
+        with self.path.open("r+b") as f:
+            f.seek(8)
+            header = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
+            header["visits"][visit]["offset"] -= 1
+            data = json.dumps(header).encode()
+            f.seek(8)
+            f.write(struct.pack("<Q", len(data)) + data)
+        with self.assertRaises(SnapshotIntegrityError):
+            load(self.path, identity, verify=verify)
 
     def test_roundtrip_bf16_and_quantized(self):
         for bits in (None, 8):
