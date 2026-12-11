@@ -16,7 +16,7 @@ and all nonempty conv slots, including conv state on global visits. Per-visit
 metadata records class, capacity/window, logical offset, end and written positions,
 and empty conv slots. Rings resume in their original physical layout.
 
-Save writes a sibling `.tmp` file with mandatory macOS F_NOCACHE, full-fsyncs,
+Save writes a uniquely named sibling `.tmp` file with mandatory macOS F_NOCACHE, full-fsyncs,
 then atomically replaces the destination. Read also requires F_NOCACHE and
 never silently falls back to cached reads. Unsupported platforms raise the
 underlying I/O error. Identity mismatches raise SnapshotMismatchError; malformed,
@@ -40,9 +40,10 @@ for simple byte-exact restoration and bounded subsequent decode.
 
 Run `uv run python -m bench.run --engine inkling-kv --ssd-roundtrip
 --contexts 4096,32768,131072 --decode-tokens 256 --mask-budget-gb 1.5`, and repeat
-with `--kv-bits 8`. The harness owns the GPU lock and deletes its snapshot in a
-finally block. Scratch snapshots live in gitignored `kv_cache/`. Save happens
-before warm-reference decode; reset releases the mutated cache before reload.
+with `--kv-bits 8`. The harness holds the GPU lock and keeps scratch snapshots
+in a per-run directory under gitignored `kv_cache/`. It removes that directory
+even if reset raises. Save precedes warm-reference decode. Reset releases the
+mutated cache before reload.
 
 Reported effective GB/s includes hashing, alignment, allocation and CPU-to-MLX
 conversion (and full sync for writes); it is not a raw SSD bandwidth test.
@@ -85,13 +86,24 @@ header bytes, data phases use tensor payload bytes, total uses file size.
 Small manifest validation, resource cleanup and cache reconstruction contribute
 to total but are not individually attributed. Timing is wall time, not CPU time.
 
+The Mini loader checks for 40 sliding and eight global visits, four conv slots per
+visit, consistent offsets, backing shapes and quantized parts before reading slabs.
+An adapter with a loaded model additionally checks the visit order, head dimensions,
+window, conv shapes and pending token against that model before installing the cache.
+The header itself has no v1 checksum. Identity fields and structural checks cannot
+detect every semantically plausible metadata edit.
+
 The benchmark reuses one prefill and saved snapshot for two cold reloads, then
-checks 256-token identity and needle recall for each. A separate restoration
-and re-save audits reconstructed MLX bytes after the timed decode; audit I/O
-and checksums are excluded from reload timing and telemetry. `--ssd-sweep`
+checks 256-token identity and needle recall for each. After timed decode, a separate
+restore and re-save in the same verification mode audits reconstructed MLX bytes.
+Reload timing and telemetry exclude audit I/O and checksums. `--ssd-sweep`
 reads every tensor with 1/2/4/8 threads and 1/4/8/16 MiB chunks twice at 128K,
 without hashing or MLX conversion. All files, including audit snapshots, are
-removed in finally blocks.
+removed on scope exit. Reload TTFT includes the adapter's identity and model
+checks. Load GB/s uses the snapshot reader's own elapsed time. Legacy memory fields
+ending in `_gb` use GiB, while throughput is decimal GB/s. Recall counts name/code
+pairs in generated text before EOS, including reasoning if present. It does not
+certify that a final answer was completed.
 
 The explicit no-copy DLPack import is supported by MLX 0.32.5. A mutation probe
 confirmed that `mx.array(np_buffer)` copies, while `mx.asarray(..., copy=False)`

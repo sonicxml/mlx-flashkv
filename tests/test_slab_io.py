@@ -85,3 +85,26 @@ class SlabIOTests(unittest.TestCase):
                     with read_slab(f.fileno(), 0, size, config, pool)[0] as slab:
                         self.assertEqual(slab[:size], b"a"[:size])
             self.assertEqual(calls, [1])
+
+    def test_hash_worker_error_and_pool_shutdown(self):
+        import threading
+
+        workers = []
+
+        class Broken:
+            def update(self, data):
+                workers.append(threading.current_thread())
+                raise RuntimeError("worker failed")
+
+        config = ReadConfig()
+        payload = hashlib.sha256()
+        with tempfile.TemporaryFile() as f:
+            f.write(b"abc")
+            f.flush()
+            with (
+                self.assertRaisesRegex(RuntimeError, "worker failed"),
+                reader_pool(config) as pool,
+                patch("inkling_kv.slab_io.hashlib.sha256", return_value=Broken()),
+            ):
+                read_slab(f.fileno(), 0, 3, config, pool, payload=payload)
+        self.assertFalse(workers[0].is_alive())

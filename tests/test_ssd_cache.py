@@ -22,6 +22,40 @@ from inkling_kv.ssd_cache import (
 
 
 class SSDCacheTests(unittest.TestCase):
+    def test_independent_loads_and_lazy_views(self):
+        save(self.path, self.make_cache(None), mx.array([42]), self.identity)
+        first, _, _ = load(self.path, self.identity)
+        second, _, _ = load(self.path, self.identity)
+        self.path.unlink()
+        kv = first[5].caches[0]
+        old = kv.keys[..., 13:14, :]
+        x = mx.ones((1, 1, 1, 64), mx.bfloat16)
+        kv.update_and_fetch(x, x)
+        mx.eval(kv.keys)
+        del first, kv
+        gc.collect()
+        self.assertEqual(old.sum().item(), 0)
+        self.assertEqual(second[5].caches[0].keys[..., 13:14, :].sum().item(), 0)
+
+    def test_nocache_failure_closes_file(self):
+        import os
+        from unittest.mock import patch
+
+        save(self.path, self.make_cache(None), mx.array([42]), self.identity)
+        descriptors = []
+
+        def fail(fd):
+            descriptors.append(fd)
+            raise OSError("nocache")
+
+        with (
+            patch("inkling_kv.ssd_cache._set_nocache", fail),
+            self.assertRaisesRegex(OSError, "nocache"),
+        ):
+            load(self.path, self.identity)
+        with self.assertRaises(OSError):
+            os.fstat(descriptors[0])
+
     def test_invalid_metadata_even_without_hashing(self):
         save(self.path, self.make_cache(None), mx.array([42]), self.identity)
         with self.path.open("r+b") as f:
