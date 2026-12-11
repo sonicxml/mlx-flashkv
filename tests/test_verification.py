@@ -13,7 +13,13 @@ def pair():
         for mode in ("bf16", "8")
     }
     return {
-        key: {"samples": copy.deepcopy(samples), "vm": {"swapouts": 0}}
+        key: {
+            "model": "test",
+            "revision": "fixed",
+            "prompt_tokens": 4028,
+            "samples": copy.deepcopy(samples),
+            "vm": {"swapouts": 0},
+        }
         for key in ("base", "candidate")
     }
 
@@ -41,6 +47,26 @@ class ComparisonTests(unittest.TestCase):
                 evaluate(Path("."), 2, report)
             self.assertEqual(report["status"], status)
             self.assertEqual(len(report["pairs"]), len(cases))
+
+    def test_noise_cannot_hide_different_tokens(self):
+        bad = pair()
+        bad["candidate"]["vm"]["swapouts"] = 1
+        bad["candidate"]["samples"]["8"]["digest"] = "changed"
+        with (
+            patch("bench.compare.run_pair", return_value=bad),
+            self.assertRaisesRegex(RuntimeError, "mismatch"),
+        ):
+            evaluate(Path("."), 2, {"pairs": []})
+
+    def test_noisy_pair_triggers_retry(self):
+        slow = pair()
+        slow["base"]["samples"]["8"]["metrics"]["prefill_s"] = 150
+        report = {"pairs": []}
+        with patch("bench.compare.run_pair", side_effect=[slow, pair(), slow, pair()]):
+            # The third sample has a stable median after one noisy pair.
+            evaluate(Path("."), 2, report)
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(report["valid_pairs"], 3)
 
     def test_persistent_regression(self):
         case = pair()

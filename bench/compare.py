@@ -31,6 +31,11 @@ def compare(pairs: list[dict]) -> dict:
     """Positive change means worse performance. Reject incomplete comparisons."""
     if not pairs:
         raise ValueError("no paired samples")
+    sessions = {
+        (r["model"], r["revision"], r["prompt_tokens"]) for pair in pairs for r in pair.values()
+    }
+    if len(sessions) != 1:
+        raise RuntimeError("model, revision or prompt length mismatch")
     changes = {}
     failures = []
     noisy = []
@@ -47,7 +52,7 @@ def compare(pairs: list[dict]) -> dict:
             base, candidate = map(median, series)
             change = (candidate / base - 1) * (-1 if key.endswith("_tps") else 1)
             changes[mode][key] = {"base": base, "candidate": candidate, "regression": change}
-            if change > limit:
+            if change > limit and not math.isclose(change, limit):
                 failures.append(f"{mode}/{key}")
             if any(
                 median(abs(x - median(side)) for x in side) / median(side) > limit
@@ -94,6 +99,8 @@ def evaluate(root: Path, rounds: int, report: dict) -> None:
     for index in range(rounds + 2):
         pair = run_pair(root, index)
         report["pairs"].append(pair)
+        # Noise can invalidate timings, never excuse different output.
+        compare(report["pairs"])
         if any(sample["vm"].get("swapouts") != 0 for sample in pair.values()):
             print("Swap activity or missing telemetry, retrying pair", flush=True)
             continue
@@ -120,7 +127,7 @@ def main():
     args = parser.parse_args()
     if args.rounds < 2:
         parser.error("at least two alternating pairs required")
-    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         report = {
             "base": export(args.base, root / "base"),
