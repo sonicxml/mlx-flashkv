@@ -283,14 +283,16 @@ class MlxAdapter(EngineAdapter):
             logits = self._step_logits(toks[:, offset : offset + c])
             if offset + c < n:
                 mx.eval([cl.state for cl in self.cache])
-                mx.clear_cache()
+                if self.attention != "fused":
+                    mx.clear_cache()
             offset += c
             chunks.append(c)
             if progress and offset < n and len(chunks) % 8 == 0:
                 el = time.perf_counter() - t0
                 print(
                     f"    prefill {offset}/{n} tok  {el:.1f}s  {offset / el:.0f} tok/s "
-                    f"peak {mx.get_peak_memory() / GB:.2f} GiB",
+                    f"peak {mx.get_peak_memory() / GB:.2f} GiB  "
+                    f"ETA {el * (n - offset) / offset:.0f}s at average rate",
                     flush=True,
                 )
         if logits is None:
@@ -436,15 +438,21 @@ class InklingKVAdapter(MlxAdapter):
     name = "inkling-kv"
 
     def set_attention(self, mode):
-        from inkling_kv.fused_attention import GlobalAttention
+        from inkling_kv.experts import PrefillMoE
+        from inkling_kv.fused_attention import FusedAttention, supports_mpp
 
         for layer in self.lm.model.layers:
-            if layer.is_sliding:
+            if supports_mpp():
+                mlp = layer.mlp
+                if isinstance(mlp, PrefillMoE):
+                    mlp = mlp.original
+                layer.mlp = PrefillMoE(mlp) if mode == "fused" else mlp
+            elif layer.is_sliding:
                 continue
             a = layer.self_attn
-            if isinstance(a, GlobalAttention):
+            if isinstance(a, FusedAttention):
                 a = a.original
-            layer.self_attn = GlobalAttention(a) if mode == "fused" else a
+            layer.self_attn = FusedAttention(a) if mode == "fused" else a
         self.attention = mode
 
     def generate(self, tokens, max_tokens, stop_at_eos=True, user_text=None, progress=False):
@@ -458,7 +466,21 @@ class InklingKVAdapter(MlxAdapter):
         from bench.io_utils import sha256_tokens
 
         self._prompt_sha256 = sha256_tokens(tokens)
-        return super().prefill(tokens, progress=progress)
+        if self.attention != "fused":
+            return super().prefill(tokens, progress=progress)
+
+        import mlx.core as mx
+
+        # Reuse similarly sized workspaces between chunks, then clear before
+        # decode. Respect a tighter allocator limit installed by the caller.
+        limit = 2 * GB
+        previous = mx.set_cache_limit(limit)
+        try:
+            if previous < limit:
+                mx.set_cache_limit(previous)
+            return super().prefill(tokens, progress=progress)
+        finally:
+            mx.set_cache_limit(previous)
 
     def _checkpoint(self) -> Callable[[], None] | None:
         """Keep MLX graph references for one unscheduled step of a single sequence."""

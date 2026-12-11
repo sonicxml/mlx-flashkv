@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 
 from inkling_kv.cache import GlobalKVCache, GlobalQuantizedKVCache
-from inkling_kv.fused_attention import attention, scale_queries
+from inkling_kv.fused_attention import attention, scale_queries, supports_mpp
 
 
 def scalar(x):
@@ -17,10 +17,10 @@ def random(*shape):
     return mx.random.normal(shape).astype(mx.bfloat16)
 
 
-def reference(q, k, v, r, w, *, sinks, offset):
+def reference(q, k, v, r, w, *, sinks, offset, sliding=False):
     def expand(a):
         if isinstance(a, (tuple, list)):
-            a = mx.dequantize(*a, bits=8)
+            a = mx.dequantize(*a, group_size=128 // a[1].shape[-1], bits=8)
         return mx.repeat(a.astype(mx.float32), 3, axis=1)
 
     k, v = expand(k), expand(v)
@@ -33,6 +33,8 @@ def reference(q, k, v, r, w, *, sinks, offset):
     scores = mx.where(
         dist < 0, -mx.inf, scores + mx.where(dist < 1024, bias.astype(mx.bfloat16), 0)
     )
+    if sliding:
+        scores = mx.where(dist >= 1024, -mx.inf, scores)
     probs = mx.softmax(mx.concatenate([scores, sinks[..., None]], axis=-1), axis=-1)
     return probs[..., :-1] @ v
 
@@ -80,6 +82,45 @@ class FusedTests(unittest.TestCase):
             out = attention(q, keys, values, r, w, sinks=sinks, offset=-1)
             self.assertTrue(mx.all(out == expected.astype(q.dtype)[None, :, :, None]).item())
 
+    @unittest.skipUnless(supports_mpp(), "requires M5 cooperative tensors")
+    def test_prefill_boundaries(self):
+        mx.random.seed(92)
+        for group in (None, 32, 64, 128):
+            for n, s, offset in [(65, 96, -2), (64, 1119, 1055), (73, 2135, 2061)]:
+                cache = (
+                    GlobalKVCache(s + 11)
+                    if group is None
+                    else GlobalQuantizedKVCache(s + 11, group)
+                )
+                k, v = cache.update_and_fetch(random(1, 8, s, 128), random(1, 8, s, 128) * 0.25)
+                q = random(1, 24, n, 128)
+                r, w = random(1, n, 24, 16), random(16, 1024) * 0.1
+                sinks = random(1, 24, n) * 2
+                for sliding in (False, True):
+                    with self.subTest(group=group, n=n, s=s, sliding=sliding):
+                        args = (q, k, v, r, w)
+                        actual = attention(*args, sinks=sinks, offset=offset, sliding=sliding)
+                        expected = reference(*args, sinks=sinks, offset=offset, sliding=sliding)
+                        error = mx.abs(actual.astype(mx.float32) - expected)
+                        self.assertLess(scalar(mx.max(error)), 0.01)
+                        self.assertLess(scalar(mx.mean(error)), 0.001)
+
+    @unittest.skipUnless(supports_mpp(), "requires M5 cooperative tensors")
+    def test_window_expiration_and_sink(self):
+        # With exactly one expired row and an oversized future row, each
+        # sibling must average 1024 visible ones with an equally heavy sink.
+        n, s = 65, 1091
+        q = mx.zeros((1, 24, n, 128), mx.bfloat16)
+        k = mx.zeros((1, 8, s, 128), q.dtype)
+        v = mx.ones_like(k)
+        v[:, :, 0] = 10000
+        v[:, :, -1] = 10000
+        r = mx.zeros((1, n, 24, 16), q.dtype)
+        w = mx.zeros((16, 1024), q.dtype)
+        sinks = mx.full((1, 24, n), 6.9375, q.dtype)
+        out = attention(q, k, v, r, w, sinks=sinks, offset=1024, sliding=True)
+        self.assertLess(scalar(mx.max(mx.abs(out - 0.5))), 0.005)
+
     def test_scaling(self):
         q = mx.ones((1, 3, 24, 128), mx.bfloat16)
         r = q[..., :16]
@@ -91,9 +132,9 @@ class FusedTests(unittest.TestCase):
 
     def test_scratch(self):
         for cls in (GlobalKVCache, GlobalQuantizedKVCache):
-            for n in (1, 16):
+            for n in (1, 16, 1024):
                 peaks = []
-                for s in (2048, 32768):
+                for s in (4096, 32768):
                     k, v = cls(s + 31).update_and_fetch(random(1, 8, s, 128), random(1, 8, s, 128))
                     q, r, w, sinks = (
                         random(1, 24, n, 128),
@@ -113,3 +154,8 @@ class FusedTests(unittest.TestCase):
                 print(cls.__name__, n, "scratch bytes", peaks)
                 self.assertGreaterEqual(min(peaks), n * 24 * 128 * 2)
                 self.assertLessEqual(peaks[1], peaks[0] + 65536)
+                if n == 1024:
+                    # BF16 bias band + FP32 carry + BF16 output, plus offset.
+                    self.assertLessEqual(
+                        max(peaks), 24 * n * (1024 * 2 + 132 * 4 + 128 * 2) + 65536
+                    )

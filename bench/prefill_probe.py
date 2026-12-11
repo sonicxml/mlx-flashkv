@@ -81,6 +81,7 @@ def profile(engine, target):
 
     from inkling_kv import GlobalKVCache, GlobalQuantizedKVCache, SlidingRingKVCache
     from inkling_kv import fused_attention as fused
+    from inkling_kv.experts import PrefillMoE
 
     counts = Counter()
     times: dict[str, float] = defaultdict(float)
@@ -111,7 +112,7 @@ def profile(engine, target):
         def call(*args, **kwargs):
             prepare(*args, **kwargs)
             result = fn(*args, **kwargs)
-            mark(label, result)
+            mark("sliding_fused" if kwargs.get("sliding") else label, result)
             return result
 
         return call
@@ -162,9 +163,16 @@ def profile(engine, target):
             (language, "banded_additive_mask", "sliding_mask", mask),
             (mx.fast, "scaled_dot_product_attention", "sliding_sdpa", sdpa),
             (fused, "attention", "global", global_inputs),
-            (language.SparseMoE, "__call__", "moe", moe_inputs),
+            (
+                PrefillMoE
+                if isinstance(engine.lm.model.layers[0].mlp, PrefillMoE)
+                else language.SparseMoE,
+                "__call__",
+                "moe",
+                moe_inputs,
+            ),
             (language.Attention, "__call__", "projections", attn_inputs),
-            (fused.GlobalAttention, "__call__", "projections", attn_inputs),
+            (fused.FusedAttention, "__call__", "projections", attn_inputs),
         ):
             install(obj, name, timed(getattr(obj, name), label, prepare))
         install(engine, "_step_logits", step(engine._step_logits))
@@ -175,8 +183,9 @@ def profile(engine, target):
     # Exclude the final post-TTFT clear and pre-timer setup.
     times["clear"] -= result["clear_cache_s"]
     times["chunk"] += result["prefill_s"] - sum(times.values())
-    for key, visits in (("global", 8), ("sliding_sdpa", 40), ("moe", 48)):
+    for key, visits in (("global", 8), ("moe", 48)):
         assert counts[key] == result["n_chunks"] * visits
+    assert counts["sliding_sdpa"] + counts["sliding_fused"] == result["n_chunks"] * 40
     return dict(
         target=target,
         tokens=len(ids),

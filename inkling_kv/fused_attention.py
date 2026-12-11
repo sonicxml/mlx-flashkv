@@ -1,4 +1,4 @@
-"""Batch-one Inkling Mini global attention. Prefix views keep their slab strides."""
+"""Batch-one Inkling Mini attention. Prefix views keep their slab strides."""
 
 from functools import cache
 
@@ -213,7 +213,12 @@ def _reduce():
     )
 
 
-def attention(q, k, v, r, w, *, sinks, offset):
+@cache
+def supports_mpp():
+    return str(mx.device_info()["architecture"]).startswith("applegpu_g17")
+
+
+def attention(q, k, v, r, w, *, sinks, offset, sliding=False):
     """Use chronological prefix views returned by the fixed-capacity caches."""
     n = q.shape[2]
     packed = isinstance(k, (tuple, list))
@@ -241,6 +246,12 @@ def attention(q, k, v, r, w, *, sinks, offset):
         or values.dtype != keys.dtype
     ):
         raise ValueError("expected Mini BF16 attention geometry")
+    if n > 1 and supports_mpp():
+        from .prefill import prefill
+
+        return prefill(q, k, v, r, w, sinks=sinks, offset=offset, group=group, sliding=sliding)
+    if sliding:
+        raise ValueError("sliding prefill requires Metal 4 on M5 and multiple queries")
     parts = (32 if s < 1024 else 512) if n == 1 else 1
     threads = 32 if n == 1 else 96
     dtype = mx.float32 if parts > 1 else q.dtype
@@ -277,7 +288,7 @@ def scale_queries(q, r, offset, config):
     return tuple((a.astype(mx.float32) * tau[:, None, None]).astype(a.dtype) for a in (q, r))
 
 
-class GlobalAttention:
+class FusedAttention:
     """Per-instance callable forwarding projections to the pinned Mini module."""
 
     def __init__(self, original):
@@ -286,19 +297,35 @@ class GlobalAttention:
     def __call__(self, x, key_input=None, value_input=None, cache=None, conv_mask=None):
         a = self.original
         if cache is None:
-            raise ValueError("global attention requires a cache")
+            raise ValueError("fused attention requires a cache")
+        if a.is_sliding and x.shape[1] == 1:
+            return a(x, key_input, value_input, cache, conv_mask)
         kv, conv = cache
         ki = x if key_input is None else key_input
         vi = x if value_input is None else value_input
-        k = a.k_sconv(a._project(a.k_proj, ki), ki, conv, conv_mask)
-        v = a.v_sconv(a._project(a.v_proj, vi), vi, conv, conv_mask)
+        k = a._project(a.k_proj, ki)
+        v = a._project(a.v_proj, vi)
+        if a.is_sliding:
+            k = a.k_sconv(k, conv, conv_mask)
+            v = a.v_sconv(v, conv, conv_mask)
+        else:
+            k = a.k_sconv(k, ki, conv, conv_mask)
+            v = a.v_sconv(v, vi, conv, conv_mask)
         q, k, v, r = a._prepare_heads(x, k, v)
         offset = kv.offset
-        q, r = scale_queries(q, r, offset, a.config)
+        if not a.is_sliding:
+            q, r = scale_queries(q, r, offset, a.config)
         q, k, v = (t.transpose(0, 2, 1, 3) for t in (q, k, v))
         k, v = kv.update_and_fetch(k, v)
+        if a.is_sliding:
+            offset = k.shape[2] - x.shape[1]
+            # The first chunk can be a transposed view. These copies are
+            # bounded by window + chunk, unlike a global prefix.
+            k, v = mx.contiguous(k), mx.contiguous(v)
         sinks = a.sink_proj(x).transpose(0, 2, 1)
-        out = attention(q, k, v, r, a.rel_proj.astype(x.dtype), sinks=sinks, offset=offset)
+        out = attention(
+            q, k, v, r, a.rel_proj.astype(x.dtype), sinks=sinks, offset=offset, sliding=a.is_sliding
+        )
         out = out.transpose(0, 2, 1, 3).reshape(1, x.shape[1], -1)
         gate = mx.sigmoid(a._project(a.gate_proj, x).astype(mx.float32))
         return a._project(a.o_proj, (out.astype(mx.float32) * gate).astype(x.dtype))
