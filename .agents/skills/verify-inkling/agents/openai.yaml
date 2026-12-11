@@ -1,0 +1,4 @@
+interface:
+  display_name: "Verify Inkling KV"
+  short_description: "Run Inkling KV correctness and performance gates"
+  default_prompt: "Use $verify-inkling to check the affected cache, decode, and SSD paths against the base commit."
