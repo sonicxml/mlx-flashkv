@@ -65,6 +65,21 @@ class FusedTests(unittest.TestCase):
                     self.assertLess(scalar(mx.max(mx.abs(out))), 1e-25)
             print(cls.__name__, "max absolute error", peak)
 
+    def test_sink_and_gqa(self):
+        # Uniform scores. At offset -1 the first query sees only the sink.
+        # The next two see one and two values respectively, plus the sink.
+        q = mx.zeros((1, 24, 3, 128), mx.bfloat16)
+        k = mx.zeros((1, 8, 7, 128), q.dtype)
+        v = mx.broadcast_to(mx.arange(1, 9, dtype=q.dtype)[None, :, None, None], k.shape)
+        r = mx.zeros((1, 3, 24, 16), q.dtype)
+        w = mx.zeros((16, 1024), q.dtype)
+        sinks = mx.zeros((1, 24, 3), q.dtype)
+        expected = (mx.arange(24) // 3 + 1)[:, None] * mx.array([0, 0.5, 2 / 3])
+        for group in (32, 64, 128):
+            keys, values = GlobalQuantizedKVCache(13, group).update_and_fetch(k, v)
+            out = attention(q, keys, values, r, w, sinks=sinks, offset=-1)
+            self.assertTrue(mx.all(out == expected.astype(q.dtype)[None, :, :, None]).item())
+
     def test_scaling(self):
         q = mx.ones((1, 3, 24, 128), mx.bfloat16)
         r = q[..., :16]
@@ -96,4 +111,5 @@ class FusedTests(unittest.TestCase):
                     peaks.append(mx.get_peak_memory() - before)
                     del out
                 print(cls.__name__, n, "scratch bytes", peaks)
+                self.assertGreaterEqual(min(peaks), n * 24 * 128 * 2)
                 self.assertLessEqual(peaks[1], peaks[0] + 65536)

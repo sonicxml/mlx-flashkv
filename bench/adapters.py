@@ -286,7 +286,7 @@ class MlxAdapter(EngineAdapter):
                 mx.clear_cache()
             offset += c
             chunks.append(c)
-            if progress and (len(chunks) % 8 == 0 or offset == n):
+            if progress and offset < n and len(chunks) % 8 == 0:
                 el = time.perf_counter() - t0
                 print(
                     f"    prefill {offset}/{n} tok  {el:.1f}s  {offset / el:.0f} tok/s "
