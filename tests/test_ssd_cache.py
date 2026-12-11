@@ -188,6 +188,9 @@ class SSDCacheTests(unittest.TestCase):
         stats = adapter.load_kv(self.path, prompt_sha256=self.identity["prompt_sha256"])
         self.assertEqual(adapter._first_token, 42)
         self.assertEqual(len(adapter.cache), 48)
+        with self.assertRaises(SnapshotMismatchError):
+            adapter.load_kv(self.path, prompt_sha256="wrong")
+        self.assertEqual(adapter._prompt_sha256, self.identity["prompt_sha256"])
         second = adapter.save_kv(self.path.with_suffix(".fresh"))
         self.assertEqual(stats["payload_sha256"], second["payload_sha256"])
         adapter.reset()

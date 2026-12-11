@@ -109,6 +109,8 @@ class MlxAdapter(EngineAdapter):
         self.revision = revision
         self.kv_bits = kv_bits
         self.kv_group_size = kv_group_size
+        if prefill_chunk != "auto" and int(prefill_chunk) < 1:
+            raise ValueError("prefill chunk must be positive")
         self.prefill_chunk = prefill_chunk
         self.mask_budget_gb = mask_budget_gb
         self.reasoning_effort = reasoning_effort
@@ -123,8 +125,6 @@ class MlxAdapter(EngineAdapter):
     def load(self) -> dict[str, Any]:
         import mlx.core as mx
         from huggingface_hub import snapshot_download
-        from mlx_vlm.utils import load_model
-        from transformers import AutoTokenizer
 
         path = Path(self.model_id)
         if not path.exists():
@@ -140,6 +140,17 @@ class MlxAdapter(EngineAdapter):
             else:
                 wired_bytes = int(float(self.wired_limit) * GB)
             self._prev_wired = mx.set_wired_limit(wired_bytes)
+        try:
+            return self._load_model(path, wired_bytes)
+        except BaseException:
+            self.close()
+            raise
+
+    def _load_model(self, path: Path, wired_bytes: int | None) -> dict[str, Any]:
+        import mlx.core as mx
+        from mlx_vlm.utils import load_model
+        from transformers import AutoTokenizer
+
         t0 = time.perf_counter()
         self.model = load_model(path, lazy=False)
         self.lm = self.model.language_model
@@ -199,7 +210,7 @@ class MlxAdapter(EngineAdapter):
         import mlx.core as mx
 
         self.cache = None
-        self._last = None
+        self._last = self._first_token = None
         mx.clear_cache()
 
     def kv_nbytes(self) -> dict[str, float]:
@@ -240,11 +251,13 @@ class MlxAdapter(EngineAdapter):
     def prefill(self, tokens: Sequence[int], progress: bool = False) -> dict[str, Any]:
         import mlx.core as mx
 
+        self._last = self._first_token = None
         self.cache = self._make_cache()
         toks = mx.array(list(tokens), dtype=mx.int32)[None]
         n = toks.shape[1]
         offset = 0
         chunks = []
+        mx.synchronize()
         t0 = time.perf_counter()
         logits = None
         while offset < n:
@@ -263,7 +276,9 @@ class MlxAdapter(EngineAdapter):
         if logits is None:
             raise ValueError("prefill() needs at least one prompt token")
         y = mx.argmax(logits[:, -1, :], axis=-1)
-        mx.eval(y)
+        # Ring writes can be independent of the logits graph. Materialize them
+        # before stopping prefill so save/decode never pays for pending writes.
+        mx.eval(y, [cl.state for cl in self.cache])
         first = int(cast("int", y.item()))
         t1 = time.perf_counter()
         # Release the prefill transients held in MLX's buffer cache. Without
@@ -293,15 +308,20 @@ class MlxAdapter(EngineAdapter):
             logits = self._step_logits(y.reshape(1, 1))
             return mx.argmax(logits[:, -1, :], axis=-1)
 
+        if n < 1 or self._last is None or self._first_token is None:
+            raise ValueError("decode requires a pending token and a positive token count")
         tokens = [self._first_token]
-        times = [time.perf_counter()]
-        y = self._last
-        nxt = step(y)
-        mx.async_eval(nxt)
         eos_index = 0 if self._first_token in self.eos_ids else None
+        times = [time.perf_counter()]
+        cur = self._last
+        nxt = None
         for i in range(1, n):
-            cur = nxt
-            if i < n - 1:
+            if stop_at_eos and eos_index is not None:
+                break
+            cur = step(cur) if nxt is None else nxt
+            # Observe the first new token before queuing more work for TTFT.
+            # Only fixed-length runs can safely advance past an unobserved EOS.
+            if not stop_at_eos and 1 < i < n - 1:
                 nxt = step(cur)
                 mx.async_eval(nxt)
             tok = int(cast("int", cur.item()))
@@ -309,9 +329,8 @@ class MlxAdapter(EngineAdapter):
             tokens.append(tok)
             if tok in self.eos_ids and eos_index is None:
                 eos_index = i
-                if stop_at_eos:
-                    break
-        self._last = cur if n > 1 else y
+        self._last = cur
+        self._first_token = tokens[-1]
         dec_s = times[-1] - times[0]
         k = len(tokens) - 1
         return {
@@ -387,7 +406,7 @@ class InklingKVAdapter(MlxAdapter):
         self._prompt_sha256 = sha256_tokens(tokens)
         return super().prefill(tokens, progress=progress)
 
-    def _snapshot_identity(self):
+    def _snapshot_identity(self, prompt_sha256=None):
         return {
             "model_repo": self.model_id,
             "model_revision": self.revision,
@@ -396,7 +415,7 @@ class InklingKVAdapter(MlxAdapter):
             ),
             "kv_bits": self.kv_bits,
             "kv_group_size": self.kv_group_size,
-            "prompt_sha256": self._prompt_sha256,
+            "prompt_sha256": self._prompt_sha256 if prompt_sha256 is None else prompt_sha256,
         }
 
     def save_kv(self, path):
@@ -407,25 +426,64 @@ class InklingKVAdapter(MlxAdapter):
     def load_kv(self, path, *, prompt_sha256=None, verify=True, config=None):
         from inkling_kv.ssd_cache import SnapshotMismatchError, load
 
-        if prompt_sha256 is not None:
-            self._prompt_sha256 = prompt_sha256
-        if not hasattr(self, "_prompt_sha256"):
+        if prompt_sha256 is None:
+            prompt_sha256 = getattr(self, "_prompt_sha256", None)
+        if not prompt_sha256:
             raise SnapshotMismatchError("fresh-session load requires expected prompt_sha256")
-        cache, last, stats = load(path, self._snapshot_identity(), verify=verify, config=config)
-        self.cache, self._last = cache, last
-        self._first_token = int(last.item())
+        cache, last, stats = load(
+            path, self._snapshot_identity(prompt_sha256), verify=verify, config=config
+        )
+        first = int(last.item())
+        if self.lm is not None:
+            self._validate_restored(cache)
+            if not 0 <= first < self.lm.config.vocab_size:
+                raise SnapshotMismatchError("pending token outside model vocabulary")
+        self._prompt_sha256 = prompt_sha256
+        self.cache, self._last, self._first_token = cache, last, first
         return stats
+
+    def _validate_restored(self, cache) -> None:
+        import mlx.core as mx
+
+        from inkling_kv import SlidingRingKVCache
+        from inkling_kv.ssd_cache import SnapshotMismatchError
+
+        cfg = self.lm.config
+        for i, (cl, sliding) in enumerate(zip(cache, self.visit_is_sliding, strict=True)):
+            kv, conv = cl.caches
+            heads = cfg.swa_num_key_value_heads if sliding else cfg.num_key_value_heads
+            dim = cfg.swa_head_dim if sliding else cfg.head_dim
+            packed = isinstance(kv.keys, tuple)
+            keys = kv.keys[0] if packed else kv.keys
+            if (
+                isinstance(kv, SlidingRingKVCache) != sliding
+                or (sliding and kv.window != cfg.sliding_window_size)
+                or keys.shape[1] != heads
+                or keys.shape[-1] * (4 if packed else 1) != dim
+                or (kv.keys[1] if packed else keys).dtype != mx.bfloat16
+            ):
+                raise SnapshotMismatchError(f"KV shape or dtype mismatch at visit {i}")
+            for j, state in enumerate(conv.cache):
+                width = heads * dim if j < 2 else cfg.hidden_size
+                if (
+                    state is None
+                    or state.shape != (1, cfg.sconv_kernel_size - 1, width)
+                    or state.dtype != mx.float32
+                ):
+                    raise SnapshotMismatchError(f"conv state mismatch at visit {i}, slot {j}")
 
     def _make_cache(self):
         from mlx_vlm.models.cache import ArraysCache, CacheList
 
         from inkling_kv import GlobalKVCache, GlobalQuantizedKVCache, SlidingRingKVCache
 
+        if len(self.visit_is_sliding) != 48 or sum(self.visit_is_sliding) != 40:
+            raise ValueError("Inkling 2 Mini requires 40 sliding and 8 global visits")
         if self.kv_bits not in (None, 8):
             raise ValueError("inkling-kv supports bf16 or 8-bit global KV")
         return [
             CacheList(
-                SlidingRingKVCache()
+                SlidingRingKVCache(self.lm.config.sliding_window_size)
                 if sliding
                 else (
                     GlobalQuantizedKVCache(self._capacity, self.kv_group_size)
@@ -662,6 +720,7 @@ def make_adapter(engine: str, model: str, **kw) -> EngineAdapter:
         allowed = {
             "revision",
             "kv_bits",
+            "kv_group_size",
             "prefill_chunk",
             "mask_budget_gb",
             "reasoning_effort",

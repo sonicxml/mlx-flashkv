@@ -1,6 +1,8 @@
 """One prefill/snapshot shared by verified and trust-local cold reloads."""
 
-import os
+import tempfile
+import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from bench import telemetry as tm
@@ -10,41 +12,42 @@ from inkling_kv.slab_io import ReadConfig
 
 
 def roundtrip(adapter, ids, case, ctx, n, *, threads, chunk_mib, do_sweep):
-    import mlx.core as mx
-
-    root = Path(__file__).resolve().parent.parent
-    path = root / "kv_cache" / f"roundtrip-{os.getpid()}.kv"
-    check_path = path.with_suffix(".check.kv")
-    try:
+    root = Path(__file__).resolve().parent.parent / "kv_cache"
+    root.mkdir(exist_ok=True)
+    config = ReadConfig(threads, chunk_mib * 1024**2)
+    with ExitStack() as stack:
+        scratch = stack.enter_context(tempfile.TemporaryDirectory(dir=root))
+        stack.callback(adapter.reset)
+        path = Path(scratch) / "roundtrip.kv"
+        check_path = path.with_suffix(".check.kv")
         snap = tm.Snapshot()
         p = adapter.prefill(ids, progress=True)
         prefill_tel = snap.finish()
+        tm.mlx_reset_peak()
         snap = tm.Snapshot()
         saved = adapter.save_kv(path)
         save_tel = snap.finish()
         warm = adapter.decode(n, stop_at_eos=False)
         adapter.reset()
-        mx.clear_cache()
         raw_sweep = sweep(path) if do_sweep else []
         modes = []
         for verify in (True, False):
-            adapter.reset()
-            mx.clear_cache()
             tm.mlx_reset_peak()
             snap = tm.Snapshot()
-            loaded = adapter.load_kv(
-                path, verify=verify, config=ReadConfig(threads, chunk_mib * 1024**2)
-            )
+            start = time.perf_counter()
+            loaded = adapter.load_kv(path, verify=verify, config=config)
+            load_wall = time.perf_counter() - start
             decoded = adapter.decode(n, stop_at_eos=False)
             telemetry = snap.finish()
-            text = adapter.tokenizer.decode(decoded["tokens"], skip_special_tokens=False)
-            ttft = loaded["seconds"] + decoded["first_decode_s"]
+            answer = decoded["tokens"][: decoded["eos_index"]]
+            text = adapter.tokenizer.decode(answer, skip_special_tokens=False)
+            ttft = load_wall + decoded["first_decode_s"]
             # Audit a separate restoration after the timed load/decode so checksum
             # work cannot warm memory or delay the measured first token.
             adapter.reset()
-            mx.clear_cache()
-            adapter.load_kv(path, verify=False, config=ReadConfig(threads, chunk_mib * 1024**2))
+            adapter.load_kv(path, verify=verify, config=config)
             checked = adapter.save_kv(check_path)
+            adapter.reset()
             check_path.unlink()
             record = {
                 "verify": verify,
@@ -53,7 +56,8 @@ def roundtrip(adapter, ids, case, ctx, n, *, threads, chunk_mib, do_sweep):
                 "speedup": p["prefill_s"] / ttft,
                 "reloaded_decode_tok_s": decoded["decode_tok_s"],
                 "byte_exact": checked["payload_sha256"] == saved["payload_sha256"],
-                "token_identical": decoded["tokens"] == warm["tokens"],
+                "token_identical": len(decoded["tokens"]) == n
+                and decoded["tokens"] == warm["tokens"],
                 "reloaded_tokens": decoded["tokens"],
                 "needle": grade(case, text),
                 "text": text,
@@ -79,7 +83,3 @@ def roundtrip(adapter, ids, case, ctx, n, *, threads, chunk_mib, do_sweep):
             "ttft_definition": "load + first new decode; independent byte audit excluded",
             **modes[0],
         }
-    finally:
-        adapter.reset()
-        path.unlink(missing_ok=True)
-        check_path.unlink(missing_ok=True)

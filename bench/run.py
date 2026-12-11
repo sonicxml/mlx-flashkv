@@ -16,7 +16,9 @@ import datetime as dt
 import fcntl
 import json
 import os
+import signal
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -33,28 +35,62 @@ DEFAULT_MODEL = "lmstudio-community/Inkling-2-Mini-MLX-4bit"
 DEFAULT_REVISION = "af9152e595415dd13dce300f88fcadbc845fb659"
 
 
+def _terminate(signum, frame):
+    raise SystemExit(128 + signum)
+
+
 class GpuLock:
+    """Keep the lock inode stable. Closing the descriptor releases flock."""
+
     def __enter__(self):
         LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
         self.f = open(LOCK_PATH, "a+")
+        self.handlers = {}
         try:
-            fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.f.seek(0)
+                sys.exit(f"GPU lock held ({LOCK_PATH}): {self.f.read().strip()} — refusing to run.")
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGTERM, signal.SIGHUP):
+                    self.handlers[sig] = signal.signal(sig, _terminate)
             self.f.seek(0)
-            sys.exit(f"GPU lock held ({LOCK_PATH}): {self.f.read().strip()} — refusing to run.")
-        self.f.seek(0)
-        self.f.truncate()
-        self.f.write(
-            f"pid={os.getpid()} started={dt.datetime.now().isoformat()} argv={' '.join(sys.argv)}\n"
-        )
-        self.f.flush()
+            self.f.truncate()
+            self.f.write(
+                f"pid={os.getpid()} started={dt.datetime.now().isoformat()} "
+                f"argv={' '.join(sys.argv)}\n"
+            )
+            self.f.flush()
+        except BaseException:
+            self._close()
+            raise
         return self
 
-    def __exit__(self, *a):
-        self.f.seek(0)
-        self.f.truncate()
-        fcntl.flock(self.f, fcntl.LOCK_UN)
-        self.f.close()
+    def _close(self):
+        try:
+            self.f.close()
+        finally:
+            for sig, handler in self.handlers.items():
+                signal.signal(sig, handler)
+
+    def __exit__(self, *args):
+        try:
+            self.f.seek(0)
+            self.f.truncate()
+        finally:
+            self._close()
+
+
+def golden_match(record: dict, baseline: dict | None) -> bool:
+    return bool(
+        baseline
+        and record["tokens"]
+        and record["sha256"]
+        and record["prompt_sha"] == baseline["prompt_sha"]
+        and record["tokens"] == baseline["tokens"]
+        and record["sha256"] == baseline["sha256"]
+    )
 
 
 def parse_args(argv=None):
@@ -84,7 +120,7 @@ def parse_args(argv=None):
     p.add_argument(
         "--wired-limit",
         default="recommended",
-        help="mx.set_wired_limit: 'recommended' (max_recommended_working_set_size), 'none', or GB",
+        help="mx.set_wired_limit: 'recommended' (max_recommended_working_set_size), 'none', or GiB",
     )
     p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--out-dir", default=str(ROOT / "results" / "raw"))
@@ -102,6 +138,10 @@ def fmt(v, nd=2):
 
 def main(argv=None):
     a = parse_args(argv)
+    if a.decode_tokens < 1 or ((a.needle or a.ssd_roundtrip) and not a.contexts.strip(", ")):
+        raise ValueError("positive decode count and nonempty context list required")
+    if a.golden and a.engine == "omlx":
+        raise ValueError("golden token comparison requires an engine returning token IDs")
     if a.ssd_roundtrip and (a.engine != "inkling-kv" or a.decode_tokens < 2):
         raise ValueError("--ssd-roundtrip requires inkling-kv and at least two decode tokens")
     if a.ssd_roundtrip:
@@ -168,8 +208,14 @@ def main(argv=None):
                 spec = json.loads((BENCH / "golden_prompts.json").read_text())
                 baseline = None
                 gpath = Path(a.golden_file)
-                if gpath.exists() and not a.golden_save:
-                    baseline = {r["id"]: r for r in json.loads(gpath.read_text())["results"]}
+                prompt_ids = [item["id"] for item in spec["prompts"]]
+                if not prompt_ids or len(set(prompt_ids)) != len(prompt_ids):
+                    raise ValueError("golden prompts must have nonempty, unique IDs")
+                if not a.golden_save:
+                    expected = json.loads(gpath.read_text())["results"]
+                    baseline = {r["id"]: r for r in expected}
+                    if len(expected) != len(prompt_ids) or set(baseline) != set(prompt_ids):
+                        raise ValueError("golden baseline prompt IDs differ")
                 results, passed = [], 0
                 for item in spec["prompts"]:
                     ids = adapter.encode_chat(item["prompt"])
@@ -182,7 +228,9 @@ def main(argv=None):
                     tel = snap.finish(with_mlx=with_mlx)
                     adapter.reset()
                     toks = r.tokens[: r.eos_index + 1] if r.eos_index is not None else r.tokens
-                    h = sha256_tokens(toks) if toks else None
+                    if not toks:
+                        raise ValueError("empty golden token stream")
+                    h = sha256_tokens(toks)
                     rec = {
                         "id": item["id"],
                         "kind": item["kind"],
@@ -195,7 +243,7 @@ def main(argv=None):
                     status = None
                     if baseline is not None:
                         b = baseline.get(item["id"])
-                        status = bool(b and b["sha256"] == h)
+                        status = golden_match(rec, b)
                         passed += int(status)
                     results.append(rec)
                     rows.append(
@@ -243,6 +291,9 @@ def main(argv=None):
                     print(f"  golden gate: {passed}/{len(results)} token-identical")
                     emit({"type": "golden_summary", "passed": passed, "total": len(results)})
 
+                    if passed != len(results):
+                        raise RuntimeError("golden token comparison failed")
+
             # ------------------------------------------------------- needle / context
             if a.needle or a.ssd_roundtrip:
                 tok = adapter.tokenizer
@@ -260,7 +311,6 @@ def main(argv=None):
                     )
                     if with_mlx:
                         tm.mlx_reset_peak()
-                    snap = tm.Snapshot()
                     if a.ssd_roundtrip:
                         from .ssd_roundtrip import roundtrip
 
@@ -286,6 +336,7 @@ def main(argv=None):
                                 flush=True,
                             )
                         continue
+                    snap = tm.Snapshot()
                     r = adapter.generate(
                         ids,
                         a.decode_tokens,
@@ -315,8 +366,8 @@ def main(argv=None):
                     print(
                         f"    -> TTFT {fmt(r.ttft_s)}s  prefill {fmt(r.prefill_tok_s, 0)} tok/s  "
                         f"decode {fmt(r.decode_tok_s)} tok/s  recall {g['hits']}/{g['n']}  "
-                        f"metal_peak {fmt(tel.get('metal_peak_gb'))} GB  "
-                        f"rss {fmt(tel['rss_gb'])} GB  "
+                        f"metal_peak {fmt(tel.get('metal_peak_gb'))} GiB  "
+                        f"rss {fmt(tel['rss_gb'])} GiB  "
                         f"swapout {tel['vm'].get('swapouts')}",
                         flush=True,
                     )
@@ -329,7 +380,7 @@ def main(argv=None):
     if ctx_rows:
         print(
             "\n| engine | kv | prompt tok | TTFT s | prefill tok/s | decode tok/s | recall "
-            "| metal peak GB | RSS GB | swapouts | compressions |"
+            "| metal peak GiB | RSS GiB | swapouts | compressions |"
         )
         print("|---|---|---|---|---|---|---|---|---|---|---|")
         for r in ctx_rows:

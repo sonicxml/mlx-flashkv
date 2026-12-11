@@ -130,6 +130,8 @@ def make_case(
     overhead_tokens: int = 64,
 ) -> NeedleCase:
     """tokenizer_count(text)->int counts tokens of the *full user message*."""
+    if not 1 <= n_needles <= len(NAMES) or target_tokens < 1:
+        raise ValueError(f"positive context and 1 to {len(NAMES)} needles required")
     rng = random.Random(seed * 1_000_003 + target_tokens)
     names = rng.sample(NAMES, n_needles)
     needles = {n: f"{rng.randint(1_000_000, 9_999_999)}" for n in names}
@@ -167,9 +169,12 @@ def make_case(
 
 
 def grade(case: NeedleCase, output: str) -> dict:
+    if not case.needles:
+        raise ValueError("cannot grade an empty needle set")
     found = {}
     for name, code in case.needles.items():
-        found[name] = bool(re.search(rf"\b{code}\b", output))
+        pair = rf"\b{re.escape(name)}(?:['’]s access code is|\s*:)\s*{code}\b"
+        found[name] = bool(re.search(pair, output, re.IGNORECASE))
     hits = sum(found.values())
     # false positives: 7-digit numbers that are not needles
     nums = set(re.findall(r"\b\d{7}\b", output))

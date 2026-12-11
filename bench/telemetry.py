@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-GB = 1024**3
+GB = 1024**3  # Historical JSON memory keys use _gb for GiB.
 
 
 def _run(cmd: list[str], cwd: str | None = None) -> str:
@@ -95,6 +95,13 @@ def vm_delta(before: dict[str, int], after: dict[str, int]) -> dict[str, Any]:
 
 def swap_usage() -> str:
     return sysctl("vm.swapusage")
+
+
+def swap_used_gib(usage: str) -> float | None:
+    match = re.search(r"\bused\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGT])", usage)
+    if not match:
+        return None
+    return round(float(match[1]) * 1024 ** ("KMGT".index(match[2]) - 2), 4)
 
 
 def memory_pressure_level() -> int | None:
@@ -198,20 +205,24 @@ def machine_info(include_mlx: bool = True) -> dict[str, Any]:
 class Snapshot:
     """Telemetry around one measured region."""
 
-    t0: float = field(default_factory=time.perf_counter)
     vm_before: dict[str, int] = field(default_factory=vm_stat)
     pressure_before: int | None = field(default_factory=memory_pressure_level)
 
+    t0: float = field(default_factory=time.perf_counter)
+
     def finish(self, extra_pid: int | None = None, with_mlx: bool = True) -> dict[str, Any]:
+        elapsed = time.perf_counter() - self.t0
         vm_after = vm_stat()
+        usage = swap_usage()
         out: dict[str, Any] = {
-            "wall_s": round(time.perf_counter() - self.t0, 4),
+            "wall_s": round(elapsed, 4),
             "rss_gb": round(rss_bytes() / GB, 3),
             "peak_rss_gb": round(peak_rss_bytes() / GB, 3),
             "vm": vm_delta(self.vm_before, vm_after),
             "memorystatus_level_before": self.pressure_before,
             "memorystatus_level_after": memory_pressure_level(),
-            "swapusage": swap_usage(),
+            "swapusage": usage,
+            "swap_used_gib": swap_used_gib(usage),
             "iogpu_wired_limit_mb": wired_limit_mb(),
         }
         if with_mlx:
