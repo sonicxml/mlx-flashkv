@@ -64,3 +64,61 @@ BF16-rounded relative bias and MLX dequantization. Tests require maximum
 absolute error below 0.01 and mean below 0.001 for the seeded input scale.
 Neither tolerance promises greedy identity after 48 visits. See STATUS.md
 for the independent gate and first differing positions.
+
+## PROFILE — Phase 3B.2, before optimization
+
+Starting tree f150380, pinned Mini, M5 Pro 16 GPU cores. Run
+`uv run python -m bench.prefill_probe --model --out results/raw/profile.jsonl`
+with the original runtime and
+`uv run python -m bench.prefill_probe --out results/raw/before.jsonl`
+for the isolated kernel. Both acquire GpuLock. Times below are wall seconds
+and shares of **instrumented** TTFT. Serial evaluation charges each stage
+for its own dispatch and wait, changes buffer lifetimes and forces even
+otherwise lazy outputs. These percentages do not partition a different,
+unprofiled run. Each prompt uses the standard four-needle builder, a
+1,024-token warm-up and every chunk through final logits and argmax.
+
+Sliding includes mask, sink/concatenation and SDPA. Projection time includes
+Q/K/V, relative features, head preparation, K/V convolutions, gates and
+output projection. Mini uses relative logits and global log scaling here,
+with no RoPE operation. Residual includes embeddings, loop messages, norms
+and residual convolutions between attention and expert calls. Overhead
+includes global updates (including packing), ring writes, chunk orchestration,
+remaining evaluation including the final logits and inter-chunk cache
+clears. The JSON separates these substeps. The last post-TTFT clear is excluded.
+
+### Architectural comparison
+
+Inspected local oMLX 5872dbc as a reference only. Its generic
+`custom_kernels/attention/fast.py` decode entry is not the Mini prefill
+implementation. The Inkling 2 model and kernel dispatch under
+`patches/inkling2` can route D=128 prefill to `utils/nax_attention.py`
+after a device check. It uses Metal tensor operations with 16-row SIMD
+fragments, 64-query by 32-key blocks, a bounded distance band and explicit
+window bounds. It also has a SIMD matrix fallback. The scheduler starts
+from 2,048 tokens and can adjust the step. The model combines projection
+work, sorts expert routes and specializes residual and convolution work.
+Our starting implementation uses eight query rows per sibling, two
+threadgroup barriers per 32 keys, and 40 upstream sliding visits that
+materialize and concatenate masks. At 32K even eliminating all global
+attention would save only 10–11 s. The historical 24.83 s vs 53.50 s
+Phase 1 comparison spans different implementations and versions. No trace
+establishes the exact historical dispatch or a causal split of that gap.
+
+### Component timings
+
+| Context | KV | TTFT | Global | Sliding | MoE | Projections | Residual | Overhead |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 32K | BF16 | 50.82 | 10.32 (20.3%) | 8.49 (16.7%) | 15.40 (30.3%) | 5.50 (10.8%) | 9.96 (19.6%) | 1.14 (2.2%) |
+| 32K | 8-bit | 51.85 | 11.23 (21.7%) | 8.50 (16.4%) | 15.41 (29.7%) | 5.53 (10.7%) | 10.00 (19.3%) | 1.18 (2.3%) |
+| 128K | BF16 | 329.51 | 167.80 (50.9%) | 34.36 (10.4%) | 61.13 (18.6%) | 22.01 (6.7%) | 40.04 (12.2%) | 4.18 (1.3%) |
+| 128K | 8-bit | 342.99 | 181.36 (52.9%) | 34.34 (10.0%) | 61.10 (17.8%) | 22.00 (6.4%) | 39.96 (11.7%) | 4.22 (1.2%) |
+
+Isolated Q=1,024, S=32K / 128K / 256K, one warm-up then five calls.
+BF16 medians 79.28 / 329.93 / 752.15 ms, 8-bit 85.83 / 351.55 / 800.19 ms.
+Useful causal QK and PV rates span 4.11–5.12 TFLOP/s. The local empirical
+BF16 roof is 24.65 TFLOP/s (best of ten warmed 4096-square MLX GEMMs,
+`bench.prefill_probe --dense`). [Apple lists up to 307 GB/s](https://www.apple.com/newsroom/2026/03/apple-debuts-m5-pro-and-m5-max-to-supercharge-the-most-demanding-pro-workflows/)
+for M5 Pro. Logical KV throughput counts the prefix once per call, including
+8-bit metadata. Cache reuse and repeated loads prevent inferring actual
+DRAM traffic from this number. See the report for per-shape samples.
