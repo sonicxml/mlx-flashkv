@@ -42,9 +42,13 @@ class ComparisonTests(unittest.TestCase):
         bad = pair()
         bad["candidate"]["vm"]["swapouts"] = 10
         for cases, status in (([bad, pair(), pair()], "pass"), ([bad] * 4, "inconclusive")):
-            report = {"pairs": []}
-            with patch("bench.compare.run_pair", side_effect=cases):
+            report: dict = {"pairs": []}
+            with (
+                patch("bench.compare.run_pair", side_effect=cases),
+                patch("builtins.print") as retry,
+            ):
                 evaluate(Path("."), 2, report)
+            self.assertEqual(retry.call_count, len(cases) - report["valid_pairs"])
             self.assertEqual(report["status"], status)
             self.assertEqual(len(report["pairs"]), len(cases))
 
@@ -61,7 +65,7 @@ class ComparisonTests(unittest.TestCase):
     def test_noisy_pair_triggers_retry(self):
         slow = pair()
         slow["base"]["samples"]["8"]["metrics"]["prefill_s"] = 150
-        report = {"pairs": []}
+        report: dict = {"pairs": []}
         with patch("bench.compare.run_pair", side_effect=[slow, pair(), slow, pair()]):
             # The third sample has a stable median after one noisy pair.
             evaluate(Path("."), 2, report)
@@ -71,7 +75,7 @@ class ComparisonTests(unittest.TestCase):
     def test_persistent_regression(self):
         case = pair()
         case["candidate"]["samples"]["bf16"]["metrics"]["eos_tps"] = 91
-        report = {"pairs": []}
+        report: dict = {"pairs": []}
         with patch("bench.compare.run_pair", return_value=case):
             evaluate(Path("."), 2, report)
         self.assertEqual(report["status"], "regression")
