@@ -84,13 +84,24 @@ class FusedTests(unittest.TestCase):
             out = attention(q, keys, values, r, w, sinks=sinks, offset=-1)
             self.assertTrue(mx.all(out == expected.astype(q.dtype)[None, :, :, None]).item())
 
+    def test_sampling_budget(self):
+        from inkling_kv.prefill import _sample_groups
+
+        self.assertEqual(_sample_groups(32768), 0)
+        self.assertEqual(_sample_groups(32800), 768)
+        for tiles in range(1025, 8705):
+            samples = _sample_groups(tiles * 32)
+            self.assertLessEqual(tiles - 256, samples * 3)
+            self.assertLessEqual(samples + 256, 3072)
+        self.assertEqual(_sample_groups(1048576), 2816)
+
     @unittest.skipUnless(supports_mpp(), "requires M5 cooperative tensors")
     def test_stratified_prefix(self):
         mx.random.seed(52)
         # The first two cases straddle the 1024-tile cutoff. The others
         # exercise unequal bin sizes and both packed tile widths.
         for cls in (GlobalKVCache, GlobalQuantizedKVCache):
-            for tiles, n in ((1024, 17), (1025, 17), (2137, 129), (1883, 385)):
+            for tiles, n in ((1024, 17), (1025, 17), (2659, 129), (1883, 385)):
                 with self.subTest(cache=cls.__name__, tiles=tiles, n=n):
                     offset = 32 * tiles + 1023 + 7
                     s = offset + n
@@ -107,17 +118,19 @@ class FusedTests(unittest.TestCase):
                         self.assertTrue(mx.array_equal(out, dense).item())
                     # Independently weight the full FP32 score matrix. This
                     # includes zero mass for every omitted key.
+                    groups = max(768, (tiles - 256 + 2) // 3)
                     heads = []
                     for h in range(3):
                         mass = [1] * 1024
-                        for i in range(768):
-                            size = (tiles - 256) * (i + 1) // 768 - (tiles - 256) * i // 768
+                        for i in range(groups):
+                            size = (tiles - 256) * (i + 1) // groups - (tiles - 256) * i // groups
                             group = [0] * size
                             group[int((h + 0.5) * size / 3)] = size
                             mass.extend(group * 32)
                         mass.extend([1] * (s - len(mass)))
                         self.assertEqual(sum(mass), s)
                         heads.append(mass)
+                    self.assertTrue(all(any(values) for values in zip(*heads, strict=True)))
                     weights = mx.array(heads * 8, mx.float32)[None, :, None, :]
                     for start in (0, n - 2):
                         rows = slice(start, start + 2)

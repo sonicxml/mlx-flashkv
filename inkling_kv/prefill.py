@@ -9,9 +9,17 @@ from functools import cache
 
 import mlx.core as mx
 
-# Sampled prefill represents the fully visible prefix with 1024 tiles.
-# The learned bias band and causal tail are always processed in full.
-PREFIX_TILES = 1024
+
+def _sample_groups(cut: int) -> int:
+    """Count 32-key samples in the middle, excluding both dense edges.
+
+    Through 272K prefix keys, every interval contains at most three
+    keys. Three sibling query heads then cover all of them collectively.
+    Cap at 96K prefix reads per head to bound work at longer contexts.
+    """
+    middle = cut // 32 - 256
+    return min(2816, max(768, (middle + 2) // 3)) if middle > 768 else 0
+
 
 _HEADER = r"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -119,16 +127,18 @@ auto prefetch = [&](int2 location) {
     }
 };
 // Map a logical tile to (start, stride). Keep the first 32 and last
-// 224 tiles. Each of the 768 middle tiles represents 32 equal-width
+// 224 tiles. Each middle tile represents 32 equal-width
 // strata. Sample one key in each, varying the phase across GQA heads.
 // Stride is also the number of keys represented by each sample.
+const int groups = Sampled ? offset[2] : 0;
+const int stop = Sampled ? (groups+256)*32 : offset[1];
 auto locate = [&](int pos) -> int2 {
     if constexpr (Sampled) {
         int tile = pos/32;
-        if (tile>=800) return int2(offset[1]-Limit+pos,1);
+        if (tile>=groups+32) return int2(offset[1]-stop+pos,1);
         if (tile>=32) {
             int middle = offset[1]/32-256;
-            int left = (tile-32)*middle/768, right = (tile-31)*middle/768;
+            int left = (tile-32)*middle/groups, right = (tile-31)*middle/groups;
             int stride = right-left;
             int phase = ((h%3)*2+1)*stride/6;
             return int2(1024+32*left+phase,stride);
@@ -136,7 +146,6 @@ auto locate = [&](int pos) -> int2 {
     }
     return int2(pos,1);
 };
-const int stop = Sampled ? Limit : offset[1];
 auto consume = [&](int pos, bool tail) {
     int2 location = locate(pos);
     int start = location.x;
@@ -291,11 +300,12 @@ def prefill(q, k, v, r, w, *, sinks, offset, group, sliding, sampled=False):
     # All earlier complete tiles have zero bias and are fully visible.
     band = mx.contiguous(r @ w)
     cut = 0 if sliding else max(0, min(keys.shape[2], offset - 1023)) // 32 * 32
+    groups = _sample_groups(cut) if sampled else 0
     inputs = [
         mx.contiguous(q),
         band,
         mx.contiguous(sinks),
-        mx.array([offset, cut], mx.int32),
+        mx.array([offset, cut, groups], mx.int32),
         keys,
         values,
     ]
@@ -314,8 +324,7 @@ def prefill(q, k, v, r, w, *, sinks, offset, group, sliding, sampled=False):
                 ("G", group),
                 ("BQ", rows),
                 ("Sliding", sliding),
-                ("Limit", PREFIX_TILES * 32),
-                ("Sampled", prefix and sampled and cut > PREFIX_TILES * 32),
+                ("Sampled", prefix and bool(groups)),
                 ("Prefix", prefix),
                 ("Resume", not prefix and bool(cut)),
             ],
