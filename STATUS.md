@@ -494,3 +494,95 @@ All 66 tests passed. Reference integration passed 10/10 goldens and both
 The paired default-path comparison passed with two valid pairs. Fixed-length
 decode changed by +0.10% BF16 and +1.45% packed, and EOS-aware decode
 by −0.61% and −0.46% respectively. This comparison uses reference attention.
+
+## Phase 3B.2 follow-up 2 — NAX scheduling on M5 Pro
+
+[Step 2 measurements](results/phase3b_nax_schedule.json) compare `8226206` with
+`f411232`. The packed prefix primes one 32-key tile and reads the next
+tile into registers before the current probability × value products.
+The final tile never reads ahead. Both threadgroup barriers and the
+single 16 KiB shared tile pair remain. In the bias band, complete tiles
+whose distances all lie in [0, 1023] load four biases per lane without
+checking individual positions. Partial, sink, future and expiration
+tiles keep the original masks. The order of the FP32 reduction is unchanged.
+
+At 64K with packed KV, separate K and V staging took 58.62 ms and double
+buffering took 51.79 ms against 51.35 ms at baseline. Prefetching before
+the value products took 49.54 ms in a separate sweep. The dense prefix
+keeps its previous schedule. Wider query groups and explicit value
+prefetching did not improve it.
+
+### Paired kernel measurements
+
+Global Q=1,024, 24 heads, D=128, capacity stride S+1,024. Both revisions
+ran in the same locked process for each sweep. Five timed calls followed
+a warm-up in each block. The first sweep ran base, candidate, candidate,
+base. The second reversed the block and context orders. Sliding used
+1,023 previous keys and 1,024 queries. To reduce clock variation for this
+short call, each sample averaged 12 calls with one synchronization.
+The table gives medians of 20 samples per revision. TFLOP/s counts
+visible QK and PV products. The dense comparator is the previously
+measured 24.65 TFLOP/s BF16 GEMM rate.
+
+| KV | Keys | Before ms | After ms | Speedup | TFLOP/s | After / dense |
+|---|---:|---:|---:|---:|---:|---:|
+| bf16 | 32768 | 25.008 | 24.731 | 1.011× | 16.23 → 16.41 | 66.6% |
+| bf16 | 131072 | 99.716 | 101.068 | 0.987× | 16.48 → 16.25 | 65.9% |
+| bf16 | 262144 | 204.324 | 204.803 | 0.998× | 16.11 → 16.07 | 65.2% |
+| 8bit | 32768 | 26.293 | 25.077 | 1.048× | 15.44 → 16.19 | 65.7% |
+| 8bit | 131072 | 101.189 | 96.245 | 1.051× | 16.24 → 17.07 | 69.2% |
+| 8bit | 262144 | 201.806 | 191.733 | 1.053× | 16.31 → 17.17 | 69.7% |
+| sliding | 2047 | 1.448 | 1.190 | 1.217× | 8.90 → 10.83 | 43.9% |
+
+All isolated BF16 outputs matched bit for bit, including those using
+packed KV. Global scratch above live inputs was 69,599,500 bytes across
+all histories. The unit test with separately allocated inputs measured
+69,615,884 bytes at both 4K and 32K. The sliding batch holds 12 calls'
+allocations at once and is used only for timing. BF16 global timing
+varied by block and showed no consistent speedup.
+
+### Full-model results
+
+One warmed run per case with 256 greedy tokens. Prior 8-bit figures
+come from Step 1, BF16 from Phase 3B.2 because Step 1 changed only packed
+KV. These are historical comparisons. The reduction column is the
+percentage of prior TTFT saved.
+
+| KV | Context | TTFT seconds | Reduction | Prefill tok/s | Decode tok/s | Metal GiB | RSS GiB | Swapouts | Recall | Matching IDs |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| BF16 | 32K | 34.44 → 37.42 | -8.68% | 873.9 | 27.14 | 21.490 | 16.540 | 0 | 4/4 | 256/256 |
+| BF16 | 128K | 177.14 → 176.86 | 0.16% | 740.7 | 20.92 | 24.490 | 16.648 | 0 | 4/4 | 256/256 |
+| 8-bit | 32K | 35.42 → 34.54 | 2.51% | 947.1 | 27.73 | 21.007 | 16.542 | 0 | 4/4 | 256/256 |
+| 8-bit | 128K | 180.77 → 174.77 | 3.32% | 749.5 | 21.92 | 22.601 | 16.648 | 0 | 4/4 | 256/256 |
+| 8-bit | 256K | 464.62 → 441.82 | 4.91% | 593.1 | 17.26 | 24.726 | 17.120 | 0 | 4/4 | 256/256 |
+
+The 256K run saved 22.80 s at the same Metal peak. Every generated
+token matched the earlier runs. VM counters are system-wide. All five
+runs had zero swapouts, though 256K recorded 2,359 swapins.
+Fitting seconds per token as a linear function of actual prompt length
+at 128K and 256K projects 20.88 minutes at 512K and 66.36 minutes at 1M
+with 8-bit KV. Adding 17 KiB per token gives 28.98 and 37.48 GiB peak
+Metal. Neither was run. The 512K estimate exceeds 20 minutes and 1M
+exceeds the device's 37.44 GiB recommended working set.
+
+The initial BF16 32K slowdown prompted four more runs from committed
+exports under the same lock. In order, Step 1 took 34.78 s, Step 2 took
+35.27 and 35.09 s, and Step 1 took 34.89 s. The two-run medians were
+34.83 and 35.18 s. This leaves a small observed 0.99% slowdown with
+too few trials to establish its cause. All four runs matched the original
+256 tokens with 4/4 recall and zero swapouts.
+
+### Verification
+
+Ruff formatting, lint, ty and 68 tests passed. The reference gate
+passed 10/10. Fused BF16 still fails the independent gate at 9/10.
+All ten fused sequences match Step 1. In a replay of `code-sql` at
+index 37 the reference favored 166910 by 0.017000 and fused favored
+196980 by 0.083284. The default remains reference.
+
+At 4K, both attention paths passed forced EOS continuation and both
+cold reload modes in both KV formats, with exact cache bytes, 256/256
+tokens, 4/4 recall and zero swapouts. The committed default-path
+comparison passed with two valid pairs. BF16 and 8-bit fixed-length
+decode rates changed by +0.29% and +0.22% respectively. EOS-aware rates
+changed by +0.47% and +0.38%. No expert or residual changes were made.
