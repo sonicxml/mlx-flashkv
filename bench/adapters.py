@@ -137,10 +137,15 @@ class MlxAdapter(EngineAdapter):
         self._last: Any = None  # last sampled token (mx.array)
         self._first_token: int | None = None
 
+    _shared: Any = None
+
     # ------------------------------------------------------------- loading
     def load(self) -> dict[str, Any]:
         import mlx.core as mx
         from huggingface_hub import snapshot_download
+
+        if self._shared is not None:
+            raise ValueError("cannot reload the model inside shared_prefix")
 
         path = Path(self.model_id)
         if not path.exists():
@@ -226,6 +231,8 @@ class MlxAdapter(EngineAdapter):
     def reset(self) -> None:
         import mlx.core as mx
 
+        if self._shared is not None:
+            self._shared.saved = None
         self.cache = None
         self._last = self._first_token = None
         mx.clear_cache()
@@ -278,6 +285,16 @@ class MlxAdapter(EngineAdapter):
         chunks = []
         mx.synchronize()
         t0 = time.perf_counter()
+        shared = self._shared
+        if shared is not None and shared.saved is not None:
+            shared.restore(self.cache)
+            offset = shared.offset
+            remaining = n - offset
+            if self.attention == "folded" and remaining - self._chunk_for(offset, remaining) < 1024:
+                from inkling_kv.fold import expand
+
+                expand(self.cache)
+        reused = offset
         logits = None
         while offset < n:
             c = self._chunk_for(offset, n - offset)
@@ -297,6 +314,8 @@ class MlxAdapter(EngineAdapter):
                 logits = self._step_logits(ids)
             if offset + c < n:
                 mx.eval([cl.state for cl in active])
+                if shared is not None and offset + c == shared.offset:
+                    shared.capture(active)
                 if self.attention == "reference":
                     mx.clear_cache()
             offset += c
@@ -304,9 +323,9 @@ class MlxAdapter(EngineAdapter):
             if progress and offset < n and len(chunks) % 8 == 0:
                 el = time.perf_counter() - t0
                 print(
-                    f"    prefill {offset}/{n} tok  {el:.1f}s  {offset / el:.0f} tok/s "
+                    f"    prefill {offset}/{n} tok  {el:.1f}s  {(offset - reused) / el:.0f} tok/s "
                     f"peak {mx.get_peak_memory() / GB:.2f} GiB  "
-                    f"ETA {el * (n - offset) / offset:.0f}s at average rate",
+                    f"ETA {el * (n - offset) / (offset - reused):.0f}s at average rate",
                     flush=True,
                 )
         if logits is None:
@@ -333,6 +352,7 @@ class MlxAdapter(EngineAdapter):
             "first_token": first,
             "chunk_sizes": sorted(set(chunks)),
             "n_chunks": len(chunks),
+            "reused_tokens": reused,
         }
 
     # ------------------------------------------------------------- decode
@@ -423,11 +443,12 @@ class MlxAdapter(EngineAdapter):
             ttft_s=round(p["prefill_s"], 4),
             decode_s=round(d["decode_s"], 4),
             decode_tok_s=round(d["decode_tok_s"], 2) if d["decode_tok_s"] else None,
-            prefill_tok_s=round(n / p["prefill_s"], 1),
+            prefill_tok_s=round((n - p["reused_tokens"]) / p["prefill_s"], 1),
             eos_index=d["eos_index"],
             extra={
                 "chunk_sizes": p["chunk_sizes"],
                 "n_chunks": p["n_chunks"],
+                "reused_tokens": p["reused_tokens"],
                 "mlx_cache_gb_before_clear": p["mlx_cache_gb_before_clear"],
                 **kv,
             },
@@ -451,11 +472,36 @@ class InklingKVAdapter(MlxAdapter):
 
     name = "inkling-kv"
 
+    @contextlib.contextmanager
+    def shared_prefix(self, tokens: Sequence[int], *, reserve: int = 4096):
+        """Share complete body chunks across serial calls with full tokenized prompts.
+
+        Reserve covers the unshared suffix plus decode space (at least 1024).
+        The first call builds the checkpoint. reset() drops it. Exit leaves
+        only the latest sequence available for decode or snapshot.
+        """
+        from inkling_kv.prefix import Prefix
+
+        if self._shared is not None or self.attention == "reference":
+            raise ValueError("shared_prefix requires a single fixed-chunk session")
+        chunk = 1024 if self.prefill_chunk == "auto" else int(self.prefill_chunk)
+        previous = getattr(self, "_capacity", 0)
+        self._shared = Prefix(
+            tokens, chunk, reserve, self.attention, (self.kv_bits, self.kv_group_size)
+        )
+        try:
+            yield self
+        finally:
+            self._shared = None
+            self._capacity = previous
+
     def set_attention(self, mode):
         from inkling_kv.experts import PrefillMoE
         from inkling_kv.fused_attention import FusedAttention, supports_mpp
         from inkling_kv.residual import PrefillController, PrefillConvolution
 
+        if self._shared is not None:
+            raise ValueError("cannot switch attention inside shared_prefix")
         if mode not in ("reference", "fused", *APPROXIMATE):
             raise ValueError("unknown attention mode")
         if mode in APPROXIMATE and not supports_mpp():
@@ -485,13 +531,22 @@ class InklingKVAdapter(MlxAdapter):
         self.attention = mode
 
     def generate(self, tokens, max_tokens, stop_at_eos=True, user_text=None, progress=False):
-        self._capacity = len(tokens) + max_tokens + 1
+        capacity = len(tokens) + max_tokens + 1
+        if self._shared is not None and capacity > self._shared.capacity:
+            raise ValueError("shared prefix capacity exceeded")
+        self._capacity = capacity
         return super().generate(
             tokens, max_tokens, stop_at_eos=stop_at_eos, user_text=user_text, progress=progress
         )
 
     def prefill(self, tokens, progress=False):
-        self._capacity = max(getattr(self, "_capacity", 0), len(tokens) + 1024)
+        if self._shared is not None:
+            self._shared.validate(
+                tokens, self.prefill_chunk, self.attention, (self.kv_bits, self.kv_group_size)
+            )
+            self._capacity = self._shared.capacity
+        else:
+            self._capacity = max(getattr(self, "_capacity", 0), len(tokens) + 1024)
         from bench.io_utils import sha256_tokens
 
         self._prompt_sha256 = sha256_tokens(tokens)
@@ -515,6 +570,10 @@ class InklingKVAdapter(MlxAdapter):
             if previous < limit:
                 mx.set_cache_limit(previous)
             return super().prefill(tokens, progress=progress)
+        except Exception:
+            if self._shared is not None:
+                self.reset()
+            raise
         finally:
             for attention in sampled:
                 attention.sample_until = 0
@@ -583,6 +642,8 @@ class InklingKVAdapter(MlxAdapter):
     def load_kv(self, path, *, prompt_sha256=None, verify=True, config=None):
         from inkling_kv.ssd_cache import SnapshotMismatchError, load
 
+        if self._shared is not None:
+            raise ValueError("cannot load a snapshot inside shared_prefix")
         if prompt_sha256 is None:
             prompt_sha256 = getattr(self, "_prompt_sha256", None)
         if not prompt_sha256:
