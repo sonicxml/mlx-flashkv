@@ -139,6 +139,48 @@ class FusedTests(unittest.TestCase):
                         self.assertLess(scalar(mx.mean(error)), 0.001)
 
     @unittest.skipUnless(supports_mpp(), "requires M5 cooperative tensors")
+    def test_prefetch_first_and_last_tiles(self):
+        mx.random.seed(391)
+        # One tile only primes the pipeline. Two and three tiles exercise
+        # the handoff and drain, including a padded final query group.
+        for n in (129, 385):
+            for tiles in (1, 2, 3):
+                with self.subTest(n=n, tiles=tiles):
+                    offset = 1023 + tiles * 32
+                    s = offset + n
+                    cache = GlobalQuantizedKVCache(s + 19)
+                    k, v = cache.update_and_fetch(random(1, 8, s, 128), random(1, 8, s, 128))
+                    q = random(1, 24, n, 128)
+                    r, w = random(1, n, 24, 16), random(16, 1024) * 0.1
+                    sinks = random(1, 24, n)
+                    args = (q, k, v, r, w)
+                    out = attention(*args, sinks=sinks, offset=offset)
+                    expected = reference(*args, sinks=sinks, offset=offset)
+                    self.assertLess(scalar(mx.max(mx.abs(out.astype(mx.float32) - expected))), 0.01)
+
+    @unittest.skipUnless(supports_mpp(), "requires M5 cooperative tensors")
+    def test_complete_band_tile_edges(self):
+        mx.random.seed(392)
+        n = 65
+        q = mx.zeros((1, 24, n, 128), mx.bfloat16)
+        r = mx.ones((1, n, 24, 16), q.dtype)
+        w = mx.zeros((16, 1024), q.dtype)
+        # Make both extreme distances and the sink carry substantial weight.
+        w[0, 0], w[0, -1] = 7, 8
+        sinks = mx.full((1, 24, n), 7, q.dtype)
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache):
+            for offset in (30, 31, 960, 961):
+                s = n + offset
+                k, v = cls(s + 5).update_and_fetch(random(1, 8, s, 128), random(1, 8, s, 128))
+                for sliding in (False, True):
+                    with self.subTest(cache=cls.__name__, offset=offset, sliding=sliding):
+                        args = (q, k, v, r, w)
+                        actual = attention(*args, sinks=sinks, offset=offset, sliding=sliding)
+                        expected = reference(*args, sinks=sinks, offset=offset, sliding=sliding)
+                        error = mx.abs(actual.astype(mx.float32) - expected)
+                        self.assertLess(scalar(mx.max(error)), 0.01)
+
+    @unittest.skipUnless(supports_mpp(), "requires M5 cooperative tensors")
     def test_window_expiration_and_sink(self):
         # With exactly one expired row and an oversized future row, each
         # sibling must average 1024 visible ones with an equally heavy sink.

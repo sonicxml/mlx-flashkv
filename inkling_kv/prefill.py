@@ -101,17 +101,28 @@ if constexpr (Resume) {
 // Only the packed, fully visible prefix uses wider query tiles.
 constexpr bool reuse = BQ > 64;
 threadgroup bfloat4 keys[reuse ? 1024 : 1], values[reuse ? 1024 : 1];
+// Prime one tile, then unpack the next into registers before P @ V.
+// The two barriers still protect the single shared pair of K/V tiles.
+constexpr int chunks = 1024 / (2*BQ);
+bfloat4 nextK[chunks], nextV[chunks];
+auto prefetch = [&](int start) {
+    #pragma clang loop unroll(full)
+    for (int i=0;i<chunks;++i) {
+        int z=thread_index_in_threadgroup+i*2*BQ;
+        int j=start+z/32, d=4*(z%32);
+        nextK[i]=read4(K,kv*K_strides[1],j,d,false /* KQ */);
+        nextV[i]=read4(V,kv*V_strides[1],j,d,false /* VQ */);
+    }
+};
 auto consume = [&](int start, bool tail) {
     if constexpr (reuse) {
-        // Each thread unpacks four adjacent channels. Wait for all readers
-        // of the previous tile, then publish both tiles to every SIMD group.
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
-        for (int z=thread_index_in_threadgroup; z<1024; z+=2*BQ) {
-            int j = start + z/32, d = 4*(z%32);
-            int dst = tile_index(z/32,d);
-            keys[dst] = read4(K,kv*K_strides[1],j,d,false /* KQ */);
-            values[dst] = read4(V,kv*V_strides[1],j,d,false /* VQ */);
+        for (int i=0;i<chunks;++i) {
+            int z=thread_index_in_threadgroup+i*2*BQ;
+            int dst=tile_index(z/32,4*(z%32));
+            keys[dst]=nextK[i];
+            values[dst]=nextV[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -138,14 +149,25 @@ auto consume = [&](int start, bool tail) {
         for (int i=r;i<4;i+=2) {
             tile[i] *= 0.088388347648f * M_LOG2E_F;
             if constexpr (!Prefix) {
-                #pragma clang loop unroll(full)
-                for (int f=0;f<4;++f) {
-                    int j=start+col+(i/2)*16+f;
-                    int dist=qi+offset[0]-j;
-                    if (j==end) tile[i][f]=float(Sink[h*n+qi])*M_LOG2E_F;
-                    else if (j>end || dist<0 || (Sliding && dist>=1024)) tile[i][f]=-INFINITY;
-                    else if (dist<1024)
-                        tile[i][f]+=float(Band[(qi*24+h)*1024+dist])*M_LOG2E_F;
+                // A complete tile spans distances [base-start-31,
+                // base-start+BQ-1]. Only edge tiles need lane masks.
+                if (!tail && base-start>=31 && base+BQ-start<=1024) {
+                    int dist0 = qi+offset[0]-start-col-(i/2)*16;
+                    const device bfloat* addr=Band+(qi*24+h)*1024;
+                    float4 bias;
+                    #pragma clang loop unroll(full)
+                    for (int f=0;f<4;++f) bias[f]=float(addr[dist0-f]);
+                    tile[i]+=bias*M_LOG2E_F;
+                } else {
+                    #pragma clang loop unroll(full)
+                    for (int f=0;f<4;++f) {
+                        int j=start+col+(i/2)*16+f;
+                        int dist=qi+offset[0]-j;
+                        if (j==end) tile[i][f]=float(Sink[h*n+qi])*M_LOG2E_F;
+                        else if (j>end || dist<0 || (Sliding && dist>=1024)) tile[i][f]=-INFINITY;
+                        else if (dist<1024)
+                            tile[i][f]+=float(Band[(qi*24+h)*1024+dist])*M_LOG2E_F;
+                    }
                 }
             }
             top = max(top,tile[i]);
@@ -163,6 +185,9 @@ auto consume = [&](int start, bool tail) {
         }
     }
 
+    if constexpr (reuse) {
+        if (start+32<offset[1]) prefetch(start+32);
+    }
     simdgroup_barrier(mem_flags::mem_none);
     #pragma clang loop unroll(full)
     for (int d=0;d<4;++d) {
@@ -183,6 +208,7 @@ auto consume = [&](int start, bool tail) {
     }
 };
 if constexpr (Prefix) {
+    if constexpr (reuse) prefetch(0);
     for (int j=0;j<offset[1];j+=32) consume(j,false);
 } else {
     int j=max(offset[1],min(lo,end/32*32));
