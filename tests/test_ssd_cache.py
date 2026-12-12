@@ -253,6 +253,19 @@ class SSDCacheTests(unittest.TestCase):
         self.assertEqual(stats["payload_sha256"], second["payload_sha256"])
         adapter.reset()
 
+    def test_sampled_snapshot_isolation(self):
+        cache = self.make_cache(None)
+        sampled = {**self.identity, "sampled_policy": "stratified-v1-chunk-1024"}
+        save(self.path, cache, mx.array([42]), sampled)
+        self.assertEqual(self.path.read_bytes()[:8], b"INKKVS01")
+        load(self.path, sampled)
+        for expected in (self.identity, {**sampled, "sampled_policy": "stratified-v1-chunk-512"}):
+            with self.assertRaises(SnapshotMismatchError):
+                load(self.path, expected, verify=False)
+        save(self.path, cache, mx.array([42]), self.identity)
+        with self.assertRaises(SnapshotMismatchError):
+            load(self.path, sampled)
+
     def test_identity_rejections(self):
         save(self.path, self.make_cache(None), mx.array([42]), self.identity)
         for key in (

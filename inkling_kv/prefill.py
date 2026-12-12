@@ -9,6 +9,10 @@ from functools import cache
 
 import mlx.core as mx
 
+# Sampled prefill represents the fully visible prefix with 512 tiles.
+# The learned bias band and causal tail are always processed in full.
+PREFIX_TILES = 512
+
 _HEADER = r"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
@@ -114,7 +118,25 @@ auto prefetch = [&](int start) {
         nextV[i]=read4(V,kv*V_strides[1],j,d,false /* VQ */);
     }
 };
-auto consume = [&](int start, bool tail) {
+// Map logical tiles to (physical key offset, multiplicity). Preserve
+// the first 32 and last 224 tiles. Divide the middle into 256 disjoint
+// strata and take the center tile of each. No gather buffer is needed.
+auto locate = [&](int pos) -> int2 {
+    if constexpr (Sampled) {
+        int tile = pos/32;
+        if (tile>=288) return int2(offset[1]-Limit+pos,1);
+        if (tile>=32) {
+            int middle = offset[1]/32-256;
+            int left = (tile-32)*middle/256, right = (tile-31)*middle/256;
+            return int2(1024+32*((left+right)/2),right-left);
+        }
+    }
+    return int2(pos,1);
+};
+const int stop = Sampled ? Limit : offset[1];
+auto consume = [&](int pos, bool tail) {
+    int2 location = locate(pos);
+    int start = location.x;
     if constexpr (reuse) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
@@ -148,6 +170,9 @@ auto consume = [&](int start, bool tail) {
         #pragma clang loop unroll(full)
         for (int i=r;i<4;i+=2) {
             tile[i] *= 0.088388347648f * M_LOG2E_F;
+            // exp2(logit + log2(count)) gives the sampled keys the mass
+            // of their stratum, including relative to the unscaled sink.
+            if constexpr (Sampled) tile[i] += fast::log2(float(location.y));
             if constexpr (!Prefix) {
                 // A complete tile spans distances [base-start-31,
                 // base-start+BQ-1]. Only edge tiles need lane masks.
@@ -186,7 +211,7 @@ auto consume = [&](int start, bool tail) {
     }
 
     if constexpr (reuse) {
-        if (start+32<offset[1]) prefetch(start+32);
+        if (pos+32<stop) prefetch(locate(pos+32).x);
     }
     simdgroup_barrier(mem_flags::mem_none);
     #pragma clang loop unroll(full)
@@ -209,7 +234,7 @@ auto consume = [&](int start, bool tail) {
 };
 if constexpr (Prefix) {
     if constexpr (reuse) prefetch(0);
-    for (int j=0;j<offset[1];j+=32) consume(j,false);
+    for (int j=0;j<stop;j+=32) consume(j,false);
 } else {
     int j=max(offset[1],min(lo,end/32*32));
     for (;j+32<=end;j+=32) consume(j,false);
@@ -255,7 +280,7 @@ def _kernel(packed):
     )
 
 
-def prefill(q, k, v, r, w, *, sinks, offset, group, sliding):
+def prefill(q, k, v, r, w, *, sinks, offset, group, sliding, sampled=False):
     packed = isinstance(k, (tuple, list))
     keys, values = (k[0], v[0]) if packed else (k, v)
     n = q.shape[2]
@@ -286,6 +311,8 @@ def prefill(q, k, v, r, w, *, sinks, offset, group, sliding):
                 ("G", group),
                 ("BQ", rows),
                 ("Sliding", sliding),
+                ("Limit", PREFIX_TILES * 32),
+                ("Sampled", prefix and sampled and cut > PREFIX_TILES * 32),
                 ("Prefix", prefix),
                 ("Resume", not prefix and bool(cut)),
             ],

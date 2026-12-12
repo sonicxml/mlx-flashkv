@@ -26,6 +26,7 @@ from inkling_kv.slab_io import set_nocache as _set_nocache
 ALIGN = PAGE_ALIGNMENT
 HEADER_SIZE = 1024 * 1024
 MAGIC = b"INKKV001"
+SAMPLED_MAGIC = b"INKKVS01"  # Older readers must reject approximate KV.
 
 
 class TensorEntry(TypedDict):
@@ -130,7 +131,8 @@ def save(path, cache, last, identity):
             if len(encoded) + 16 > HEADER_SIZE:
                 raise SnapshotError("snapshot header exceeds reserved region")
             f.seek(0)
-            _write(f, MAGIC + struct.pack("<Q", len(encoded)) + encoded)
+            magic = SAMPLED_MAGIC if "sampled_policy" in identity else MAGIC
+            _write(f, magic + struct.pack("<Q", len(encoded)) + encoded)
             f.flush()
             import fcntl
 
@@ -274,7 +276,7 @@ def read_header(f, identity: dict | None = None) -> tuple[dict, int]:
     """Read and validate the bounded v1 header of an open snapshot."""
     try:
         prefix = f.read(16)
-        if len(prefix) != 16 or prefix[:8] != MAGIC:
+        if len(prefix) != 16 or prefix[:8] not in (MAGIC, SAMPLED_MAGIC):
             raise SnapshotIntegrityError("invalid snapshot magic or truncated prefix")
         length = struct.unpack("<Q", prefix[8:])[0]
         if length > HEADER_SIZE - 16:
@@ -289,6 +291,11 @@ def read_header(f, identity: dict | None = None) -> tuple[dict, int]:
             or header["version"] != 1
         ):
             raise SnapshotMismatchError("unsupported snapshot version")
+        sampled = prefix[:8] == SAMPLED_MAGIC
+        if sampled != ("sampled_policy" in header):
+            raise SnapshotIntegrityError("attention policy disagrees with snapshot magic")
+        if identity is not None and sampled != ("sampled_policy" in identity):
+            raise SnapshotMismatchError("sampled attention policy mismatch")
         for key, value in (identity or {}).items():
             if key not in header or header[key] != value:
                 raise SnapshotMismatchError(f"snapshot {key} mismatch")

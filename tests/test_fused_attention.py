@@ -17,7 +17,7 @@ def random(*shape):
     return mx.random.normal(shape).astype(mx.bfloat16)
 
 
-def reference(q, k, v, r, w, *, sinks, offset, sliding=False):
+def reference(q, k, v, r, w, *, sinks, offset, sliding=False, mass=None):
     def expand(a):
         if isinstance(a, (tuple, list)):
             a = mx.dequantize(*a, group_size=128 // a[1].shape[-1], bits=8)
@@ -35,6 +35,8 @@ def reference(q, k, v, r, w, *, sinks, offset, sliding=False):
     )
     if sliding:
         scores = mx.where(dist >= 1024, -mx.inf, scores)
+    if mass is not None:
+        scores = scores + mx.log(mass)
     probs = mx.softmax(mx.concatenate([scores, sinks[..., None]], axis=-1), axis=-1)
     return probs[..., :-1] @ v
 
@@ -81,6 +83,82 @@ class FusedTests(unittest.TestCase):
             keys, values = GlobalQuantizedKVCache(13, group).update_and_fetch(k, v)
             out = attention(q, keys, values, r, w, sinks=sinks, offset=-1)
             self.assertTrue(mx.all(out == expected.astype(q.dtype)[None, :, :, None]).item())
+
+    @unittest.skipUnless(supports_mpp(), "requires M5 cooperative tensors")
+    def test_stratified_prefix(self):
+        mx.random.seed(52)
+        # The first two cases straddle the 512-tile cutoff. The others
+        # exercise unequal bin sizes and both packed tile widths.
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache):
+            for tiles, n in ((512, 17), (513, 17), (1117, 129), (767, 385)):
+                with self.subTest(cache=cls.__name__, tiles=tiles, n=n):
+                    offset = 32 * tiles + 1023 + 7
+                    s = offset + n
+                    k, v = cls(s + 7).update_and_fetch(
+                        random(1, 8, s, 128), random(1, 8, s, 128) * 0.25
+                    )
+                    q = random(1, 24, n, 128)
+                    r, w = random(1, n, 24, 16), random(16, 1024) * 0.1
+                    sinks = random(1, 24, n) + 10
+                    args = (q, k, v, r, w)
+                    out = attention(*args, sinks=sinks, offset=offset, sampled=True)
+                    if tiles == 512:
+                        dense = attention(*args, sinks=sinks, offset=offset)
+                        self.assertTrue(mx.array_equal(out, dense).item())
+                    # Independently weight the full FP32 score matrix. This
+                    # includes zero mass for every omitted tile.
+                    mass = [1] * 32
+                    for i in range(256):
+                        size = (tiles - 256) * (i + 1) // 256 - (tiles - 256) * i // 256
+                        group = [0] * size
+                        group[size // 2] = size
+                        mass.extend(group)
+                    mass.extend([1] * 224)
+                    self.assertEqual(len(mass), tiles)
+                    self.assertEqual(sum(mass), tiles)
+                    weights = mx.concatenate(
+                        [mx.repeat(mx.array(mass), 32), mx.ones((s - tiles * 32,))]
+                    )
+                    for start in (0, n - 2):
+                        rows = slice(start, start + 2)
+                        ref = reference(
+                            q[:, :, rows],
+                            k,
+                            v,
+                            r[:, rows],
+                            w,
+                            sinks=sinks[:, :, rows],
+                            offset=offset + start,
+                            mass=weights,
+                        )
+                        error = mx.abs(out[:, :, rows].astype(mx.float32) - ref)
+                        self.assertLess(scalar(mx.max(error)), 0.002)
+                        self.assertLess(scalar(mx.mean(error)), 0.0001)
+
+    @unittest.skipUnless(supports_mpp(), "requires M5 cooperative tensors")
+    def test_sampled_scratch(self):
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache):
+            peaks = []
+            for s in (32768, 65536):
+                n = 129
+                k, v = cls(s + 11).update_and_fetch(random(1, 8, s, 128), random(1, 8, s, 128))
+                q, r, w, sinks = (
+                    random(1, 24, n, 128),
+                    random(1, n, 24, 16),
+                    random(16, 1024),
+                    random(1, 24, n),
+                )
+                mx.eval(q, r, w, sinks, k, v)
+                mx.synchronize()
+                mx.reset_peak_memory()
+                before = mx.get_active_memory()
+                out = attention(q, k, v, r, w, sinks=sinks, offset=s - n, sampled=True)
+                mx.eval(out)
+                mx.synchronize()
+                peaks.append(mx.get_peak_memory() - before)
+                del out
+            self.assertLessEqual(max(peaks), 24 * n * (1024 * 2 + 132 * 4 + 128 * 2) + 65536)
+            self.assertLessEqual(abs(peaks[1] - peaks[0]), 65536)
 
     @unittest.skipUnless(supports_mpp(), "requires M5 cooperative tensors")
     def test_prefill_boundaries(self):

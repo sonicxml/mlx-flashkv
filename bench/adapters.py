@@ -122,8 +122,8 @@ class MlxAdapter(EngineAdapter):
         if prefill_chunk != "auto" and int(prefill_chunk) < 1:
             raise ValueError("prefill chunk must be positive")
         self.prefill_chunk = prefill_chunk
-        if attention not in ("fused", "reference") or (
-            attention == "fused" and self.name != "inkling-kv"
+        if attention not in ("fused", "sampled", "reference") or (
+            attention != "reference" and self.name != "inkling-kv"
         ):
             raise ValueError("fused attention requires inkling-kv")
         self.attention = attention
@@ -179,8 +179,8 @@ class MlxAdapter(EngineAdapter):
         eos = gen_cfg.get("eos_token_id", cfg.get("eos_token_id"))
         self.eos_ids = set(eos if isinstance(eos, list) else [eos]) - {None}
         tc = self.lm.config
-        if isinstance(self, InklingKVAdapter) and self.attention == "fused":
-            self.set_attention("fused")
+        if isinstance(self, InklingKVAdapter) and self.attention != "reference":
+            self.set_attention(self.attention)
         self.n_heads = tc.num_attention_heads
         self.layer_indices = list(tc.layer_indices)
         self.visit_is_sliding = [tc.layer_is_sliding(i) for i in self.layer_indices]
@@ -251,7 +251,7 @@ class MlxAdapter(EngineAdapter):
     def _chunk_for(self, offset: int, remaining: int) -> int:
         if self.prefill_chunk != "auto":
             return min(int(self.prefill_chunk), remaining)
-        if isinstance(self, InklingKVAdapter) and self.attention == "fused":
+        if isinstance(self, InklingKVAdapter) and self.attention != "reference":
             return min(1024, remaining)
         # Inkling's global layers materialise a dense bf16 additive mask of
         # shape [1, H, chunk, S]. Keep it under mask_budget_gb.
@@ -283,7 +283,7 @@ class MlxAdapter(EngineAdapter):
             logits = self._step_logits(toks[:, offset : offset + c])
             if offset + c < n:
                 mx.eval([cl.state for cl in self.cache])
-                if self.attention != "fused":
+                if self.attention == "reference":
                     mx.clear_cache()
             offset += c
             chunks.append(c)
@@ -442,9 +442,16 @@ class InklingKVAdapter(MlxAdapter):
         from inkling_kv.fused_attention import FusedAttention, supports_mpp
         from inkling_kv.residual import PrefillController, PrefillConvolution
 
+        if mode not in ("reference", "fused", "sampled"):
+            raise ValueError("unknown attention mode")
+        if mode == "sampled" and not supports_mpp():
+            raise ValueError("sampled attention requires M5 cooperative tensors")
+        if self.cache is not None and (mode == "sampled") != (self.attention == "sampled"):
+            raise ValueError("reset the cache before switching sampled attention")
+
         def select(module, wrapper):
             original = module.original if isinstance(module, wrapper) else module
-            return wrapper(original) if mode == "fused" else original
+            return wrapper(original) if mode != "reference" else original
 
         for layer in self.lm.model.layers:
             if supports_mpp():
@@ -470,7 +477,7 @@ class InklingKVAdapter(MlxAdapter):
         from bench.io_utils import sha256_tokens
 
         self._prompt_sha256 = sha256_tokens(tokens)
-        if self.attention != "fused":
+        if self.attention == "reference":
             return super().prefill(tokens, progress=progress)
 
         import mlx.core as mx
@@ -478,12 +485,21 @@ class InklingKVAdapter(MlxAdapter):
         # Reuse similarly sized workspaces between chunks, then clear before
         # decode. Respect a tighter allocator limit installed by the caller.
         limit = 2 * GB
+        # Keep at least the final 1024 prompt queries dense, even when
+        # the last chunk is short. Decode always scans the full history.
+        sampled = []
+        if self.attention == "sampled":
+            sampled = [layer.self_attn for layer in self.lm.model.layers if not layer.is_sliding]
         previous = mx.set_cache_limit(limit)
         try:
+            for attention in sampled:
+                attention.sample_until = max(0, len(tokens) - 1024)
             if previous < limit:
                 mx.set_cache_limit(previous)
             return super().prefill(tokens, progress=progress)
         finally:
+            for attention in sampled:
+                attention.sample_until = 0
             mx.set_cache_limit(previous)
 
     def _checkpoint(self) -> Callable[[], None] | None:
@@ -524,7 +540,7 @@ class InklingKVAdapter(MlxAdapter):
         return rollback
 
     def _snapshot_identity(self, prompt_sha256=None):
-        return {
+        identity = {
             "model_repo": self.model_id,
             "model_revision": self.revision,
             "quantization": json.loads((self.model_path / "config.json").read_text()).get(
@@ -534,6 +550,11 @@ class InklingKVAdapter(MlxAdapter):
             "kv_group_size": self.kv_group_size,
             "prompt_sha256": self._prompt_sha256 if prompt_sha256 is None else prompt_sha256,
         }
+
+        if self.attention == "sampled":
+            chunk = 1024 if self.prefill_chunk == "auto" else int(self.prefill_chunk)
+            identity["sampled_policy"] = f"stratified-v1-chunk-{chunk}"
+        return identity
 
     def save_kv(self, path):
         from inkling_kv.ssd_cache import save

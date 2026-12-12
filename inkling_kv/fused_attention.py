@@ -218,7 +218,7 @@ def supports_mpp():
     return str(mx.device_info()["architecture"]).startswith("applegpu_g17")
 
 
-def attention(q, k, v, r, w, *, sinks, offset, sliding=False):
+def attention(q, k, v, r, w, *, sinks, offset, sliding=False, sampled=False):
     """Use chronological prefix views returned by the fixed-capacity caches."""
     n = q.shape[2]
     packed = isinstance(k, (tuple, list))
@@ -249,7 +249,9 @@ def attention(q, k, v, r, w, *, sinks, offset, sliding=False):
     if n > 1 and supports_mpp():
         from .prefill import prefill
 
-        return prefill(q, k, v, r, w, sinks=sinks, offset=offset, group=group, sliding=sliding)
+        return prefill(
+            q, k, v, r, w, sinks=sinks, offset=offset, group=group, sliding=sliding, sampled=sampled
+        )
     if sliding:
         raise ValueError("sliding prefill requires Metal 4 on M5 and multiple queries")
     parts = (32 if s < 1024 else 512) if n == 1 else 1
@@ -293,6 +295,7 @@ class FusedAttention:
 
     def __init__(self, original):
         self.original = original
+        self.sample_until = 0
 
     def __call__(self, x, key_input=None, value_input=None, cache=None, conv_mask=None):
         a = self.original
@@ -324,7 +327,15 @@ class FusedAttention:
             k, v = mx.contiguous(k), mx.contiguous(v)
         sinks = a.sink_proj(x).transpose(0, 2, 1)
         out = attention(
-            q, k, v, r, a.rel_proj.astype(x.dtype), sinks=sinks, offset=offset, sliding=a.is_sliding
+            q,
+            k,
+            v,
+            r,
+            a.rel_proj.astype(x.dtype),
+            sinks=sinks,
+            offset=offset,
+            sliding=a.is_sliding,
+            sampled=not a.is_sliding and offset + x.shape[1] <= self.sample_until,
         )
         out = out.transpose(0, 2, 1, 3).reshape(1, x.shape[1], -1)
         gate = mx.sigmoid(a._project(a.gate_proj, x).astype(mx.float32))
