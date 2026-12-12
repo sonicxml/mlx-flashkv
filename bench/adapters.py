@@ -440,19 +440,23 @@ class InklingKVAdapter(MlxAdapter):
     def set_attention(self, mode):
         from inkling_kv.experts import PrefillMoE
         from inkling_kv.fused_attention import FusedAttention, supports_mpp
+        from inkling_kv.residual import PrefillController, PrefillConvolution
+
+        def select(module, wrapper):
+            original = module.original if isinstance(module, wrapper) else module
+            return wrapper(original) if mode == "fused" else original
 
         for layer in self.lm.model.layers:
             if supports_mpp():
-                mlp = layer.mlp
-                if isinstance(mlp, PrefillMoE):
-                    mlp = mlp.original
-                layer.mlp = PrefillMoE(mlp) if mode == "fused" else mlp
+                layer.mlp = select(layer.mlp, PrefillMoE)
+                layer.attn_sconv = select(layer.attn_sconv, PrefillConvolution)
+                layer.mlp_sconv = select(layer.mlp_sconv, PrefillConvolution)
+                if hasattr(layer, "controllers"):
+                    for name, controller in layer.controllers.items():
+                        layer.controllers[name] = select(controller, PrefillController)
             elif layer.is_sliding:
                 continue
-            a = layer.self_attn
-            if isinstance(a, FusedAttention):
-                a = a.original
-            layer.self_attn = FusedAttention(a) if mode == "fused" else a
+            layer.self_attn = select(layer.self_attn, FusedAttention)
         self.attention = mode
 
     def generate(self, tokens, max_tokens, stop_at_eos=True, user_text=None, progress=False):

@@ -56,7 +56,7 @@ class PrefillMoE:
         ids = indices.flatten()
         order = mx.argsort(ids)
         experts = ids[order]
-        rows = x[0, order // 8, None, :]
+        rows = mx.take(x[0], order // 8, axis=0)[:, None, :]
         mlp = a.switch_mlp
         up = mlp.up_proj(rows, experts, sorted_indices=True)
         gate = mlp.gate_proj(rows, experts, sorted_indices=True)
