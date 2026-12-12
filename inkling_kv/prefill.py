@@ -42,6 +42,13 @@ inline float rowsum(float4 x) {
     partial += simd_shuffle_xor(partial,1);
     return partial + simd_shuffle_xor(partial,8);
 }
+
+// Index a 32 x 128 BF16 tile in bfloat4 units. Permute the eight
+// 16-channel blocks by row so the eight rows of a matrix fragment
+// access different blocks instead of hitting the same banks.
+inline int tile_index(int row, int channel) {
+    return row*32 + ((channel/4) ^ ((row & 7)*4));
+}
 """
 
 _DENSE = r"""
@@ -56,9 +63,9 @@ return bfloat4(float4(bytes)*float(scales[index]) + float(biases[index]));
 _BODY = r"""
 const int h = threadgroup_position_in_grid.z, kv = h/3;
 const int n = Q_shape[2], s = K_shape[2];
-// All four SIMD groups must agree on loop bounds at the barrier. Clamp
+// All SIMD groups must agree on loop bounds at the barriers. Clamp
 // reads for partial query tiles and predicate only the final stores.
-const int block = threadgroup_position_in_grid.y*64;
+const int block = threadgroup_position_in_grid.y*BQ;
 const int first = block + simdgroup_index_in_threadgroup*16;
 
 const int lane = thread_index_in_simdgroup;
@@ -66,7 +73,7 @@ const int row = (lane>>4)*4 + ((lane>>1)&3);
 const int col = (lane&8) + (lane&1)*4;
 const int base = block + offset[0];
 const int lo = Sliding ? max(0,base-1023)/32*32 : 0;
-const int end = min(s, max(0,base+64+31)/32*32);
+const int end = min(s, max(0,base+BQ+31)/32*32);
 const device bfloat4* q0=(const device bfloat4*)(Q+(h*n+min(n-1,first+row))*128+col);
 const device bfloat4* q1=(const device bfloat4*)(Q+(h*n+min(n-1,first+row+8))*128+col);
 auto read4 = [&](const device auto* data, uint head, int j, int d, bool tail
@@ -91,16 +98,33 @@ if constexpr (Resume) {
         }
     }
 }
-// The sink occupies the next column after the live keys and has zero V.
-// For a wholly masked window the only live column is the sink.
+// Only the packed, fully visible prefix uses wider query tiles.
+constexpr bool reuse = BQ > 64;
+threadgroup bfloat4 keys[reuse ? 1024 : 1], values[reuse ? 1024 : 1];
 auto consume = [&](int start, bool tail) {
+    if constexpr (reuse) {
+        // Each thread unpacks four adjacent channels. Wait for all readers
+        // of the previous tile, then publish both tiles to every SIMD group.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (int z=thread_index_in_threadgroup; z<1024; z+=2*BQ) {
+            int j = start + z/32, d = 4*(z%32);
+            int dst = tile_index(z/32,d);
+            keys[dst] = read4(K,kv*K_strides[1],j,d,false /* KQ */);
+            values[dst] = read4(V,kv*V_strides[1],j,d,false /* VQ */);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     float4 tile[4] = {};
     #pragma clang loop unroll_count(4)
     for (int d=0;d<8;++d) {
         bfloat4 key[4];
         #pragma clang loop unroll(full)
-        for (int i=0;i<4;++i)
-            key[i] = read4(K,kv*K_strides[1],start+row+i*8,d*16+col,tail /* KQ */);
+        for (int i=0;i<4;++i) {
+            int j = row+i*8, c = d*16+col;
+            key[i] = reuse ? keys[tile_index(j,c)]
+                           : read4(K,kv*K_strides[1],start+j,c,tail /* KQ */);
+        }
         bfloat4 sq[2] = {q0[d*4], q1[d*4]};
         product<true>(sq,key,tile);
     }
@@ -142,17 +166,18 @@ auto consume = [&](int start, bool tail) {
     simdgroup_barrier(mem_flags::mem_none);
     #pragma clang loop unroll(full)
     for (int d=0;d<4;++d) {
-        if (d==2) threadgroup_barrier(mem_flags::mem_none);
+        if (!reuse && d==2) threadgroup_barrier(mem_flags::mem_none);
         #pragma clang loop unroll(full)
         for (int i=0;i<4;++i) out[d*4+i] *= adjust[i%2];
         #pragma clang loop unroll(full)
         for (int u=0;u<2;++u) {
             bfloat4 value[4];
             #pragma clang loop unroll(full)
-            for (int i=0;i<4;++i)
-                value[i] = read4(V,kv*V_strides[1],
-                                 start+u*16+row+(i%2)*8,d*32+(i/2)*16+col,
-                                 tail /* VQ */);
+            for (int i=0;i<4;++i) {
+                int j = u*16+row+(i%2)*8, c = d*32+(i/2)*16+col;
+                value[i] = reuse ? values[tile_index(j,c)]
+                                 : read4(V,kv*V_strides[1],start+j,c,tail /* VQ */);
+            }
             product<false>(tile+u*2,value,out+d*4);
         }
     }
@@ -162,6 +187,7 @@ if constexpr (Prefix) {
 } else {
     int j=max(offset[1],min(lo,end/32*32));
     for (;j+32<=end;j+=32) consume(j,false);
+    // The sink follows the live keys and has zero V.
     consume(j,true);
 }
 #pragma clang loop unroll(full)
@@ -222,16 +248,23 @@ def prefill(q, k, v, r, w, *, sinks, offset, group, sliding):
     scales = [*k[1:], *v[1:]] if packed else []
 
     def run(prefix, state):
+        # One SIMD group processes 16 queries. Use 16 groups only if
+        # pairing 128-row tiles adds no padding and leaves enough work.
+        rows = 64
+        if prefix and packed and n >= 128:
+            rows = 256 if n > 384 and (n + 127) // 128 % 2 == 0 else 128
+        threads = 2 * rows
         return _kernel(packed)(
             inputs=[*inputs, state, *scales],
             template=[
                 ("G", group),
+                ("BQ", rows),
                 ("Sliding", sliding),
                 ("Prefix", prefix),
                 ("Resume", not prefix and bool(cut)),
             ],
-            grid=(128, (n + 63) // 64, 24),
-            threadgroup=(128, 1, 1),
+            grid=(threads, (n + rows - 1) // rows, 24),
+            threadgroup=(threads, 1, 1),
             output_shapes=[(1, 24, n, 132) if prefix else q.shape],
             output_dtypes=[mx.float32 if prefix else q.dtype],
         )[0]

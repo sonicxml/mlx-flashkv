@@ -106,6 +106,39 @@ class FusedTests(unittest.TestCase):
                         self.assertLess(scalar(mx.mean(error)), 0.001)
 
     @unittest.skipUnless(supports_mpp(), "requires M5 cooperative tensors")
+    def test_packed_prefix_reuse(self):
+        mx.random.seed(38)
+        # Exercise both shared tile widths, including padded SIMD groups
+        # and a non-aligned transition from the common prefix to the band.
+        for group in (32, 64, 128):
+            for n, width in ((257, 128), (513, 128), (491, 256), (1024, 256)):
+                with self.subTest(group=group, n=n):
+                    s = 2137 + n
+                    offset = s - n - 3
+                    cache = GlobalQuantizedKVCache(s + 53, group)
+                    k, v = cache.update_and_fetch(random(1, 8, s, 128), random(1, 8, s, 128) * 0.25)
+                    q = random(1, 24, n, 128)
+                    r, w = random(1, n, 24, 16), random(16, 1024) * 0.1
+                    sinks = random(1, 24, n) * 2
+                    out = attention(q, k, v, r, w, sinks=sinks, offset=offset)
+                    # Check all heads at the first, interior and last tile
+                    # boundaries without allocating a full Q by S oracle.
+                    for start in (0, width - 1, n - 2):
+                        rows = slice(start, start + 2)
+                        expected = reference(
+                            q[:, :, rows],
+                            k,
+                            v,
+                            r[:, rows],
+                            w,
+                            sinks=sinks[:, :, rows],
+                            offset=offset + start,
+                        )
+                        error = mx.abs(out[:, :, rows].astype(mx.float32) - expected)
+                        self.assertLess(scalar(mx.max(error)), 0.01)
+                        self.assertLess(scalar(mx.mean(error)), 0.001)
+
+    @unittest.skipUnless(supports_mpp(), "requires M5 cooperative tensors")
     def test_window_expiration_and_sink(self):
         # With exactly one expired row and an oversized future row, each
         # sibling must average 1024 visible ones with an equally heavy sink.
