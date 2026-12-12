@@ -119,9 +119,9 @@ def parse_args(argv=None):
     p.add_argument("--kv-bits", default="none", choices=["none", "8", "4"])
     p.add_argument(
         "--attention",
-        choices=["reference", "fused", "sampled"],
+        choices=["reference", "fused", "sampled", "folded"],
         default="reference",
-        help="sampled is experimental approximate prefill on M5",
+        help="sampled and folded are experimental approximate prefill modes on M5",
     )
     p.add_argument("--prefill-chunk", default="auto")
     p.add_argument("--mask-budget-gb", type=float, default=6.0)

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, TypedDict, cast
 
 GB = 1024**3
+APPROXIMATE = ("sampled", "folded")
 
 
 class DecodeResult(TypedDict):
@@ -122,7 +123,7 @@ class MlxAdapter(EngineAdapter):
         if prefill_chunk != "auto" and int(prefill_chunk) < 1:
             raise ValueError("prefill chunk must be positive")
         self.prefill_chunk = prefill_chunk
-        if attention not in ("fused", "sampled", "reference") or (
+        if attention not in ("fused", "reference", *APPROXIMATE) or (
             attention != "reference" and self.name != "inkling-kv"
         ):
             raise ValueError("fused attention requires inkling-kv")
@@ -280,9 +281,22 @@ class MlxAdapter(EngineAdapter):
         logits = None
         while offset < n:
             c = self._chunk_for(offset, n - offset)
-            logits = self._step_logits(toks[:, offset : offset + c])
+            ids = toks[:, offset : offset + c]
+            active = self.cache
+            if self.attention == "folded" and n - offset - c >= 1024:
+                from inkling_kv.fold import expand, two_pass
+
+                with two_pass(self.lm.model, self.cache) as active:
+                    self.lm(inputs=ids, cache=active, skip_logits=True)
+                # Switch once, before the first chunk touching the last
+                # 1024 tokens. All decode calls retain the full visit list.
+                remaining = n - offset - c
+                if remaining - self._chunk_for(offset + c, remaining) < 1024:
+                    expand(self.cache)
+            else:
+                logits = self._step_logits(ids)
             if offset + c < n:
-                mx.eval([cl.state for cl in self.cache])
+                mx.eval([cl.state for cl in active])
                 if self.attention == "reference":
                     mx.clear_cache()
             offset += c
@@ -442,11 +456,15 @@ class InklingKVAdapter(MlxAdapter):
         from inkling_kv.fused_attention import FusedAttention, supports_mpp
         from inkling_kv.residual import PrefillController, PrefillConvolution
 
-        if mode not in ("reference", "fused", "sampled"):
+        if mode not in ("reference", "fused", *APPROXIMATE):
             raise ValueError("unknown attention mode")
-        if mode == "sampled" and not supports_mpp():
+        if mode in APPROXIMATE and not supports_mpp():
             raise ValueError("sampled attention requires M5 cooperative tensors")
-        if self.cache is not None and (mode == "sampled") != (self.attention == "sampled"):
+        if (
+            self.cache is not None
+            and mode != self.attention
+            and (mode in APPROXIMATE or self.attention in APPROXIMATE)
+        ):
             raise ValueError("reset the cache before switching sampled attention")
 
         def select(module, wrapper):
@@ -488,7 +506,7 @@ class InklingKVAdapter(MlxAdapter):
         # Keep at least the final 1024 prompt queries dense, even when
         # the last chunk is short. Decode always scans the full history.
         sampled = []
-        if self.attention == "sampled":
+        if self.attention in APPROXIMATE:
             sampled = [layer.self_attn for layer in self.lm.model.layers if not layer.is_sliding]
         previous = mx.set_cache_limit(limit)
         try:
@@ -551,9 +569,10 @@ class InklingKVAdapter(MlxAdapter):
             "prompt_sha256": self._prompt_sha256 if prompt_sha256 is None else prompt_sha256,
         }
 
-        if self.attention == "sampled":
+        if self.attention in APPROXIMATE:
             chunk = 1024 if self.prefill_chunk == "auto" else int(self.prefill_chunk)
-            identity["sampled_policy"] = f"coverage-v1-chunk-{chunk}"
+            policy = "coverage-fold2-v1" if self.attention == "folded" else "coverage-v1"
+            identity["sampled_policy"] = f"{policy}-chunk-{chunk}"
         return identity
 
     def save_kv(self, path):
