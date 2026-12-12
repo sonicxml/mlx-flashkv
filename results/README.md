@@ -11,6 +11,7 @@ Git LFS stores the JSON files. Run `git lfs pull` if a file contains a pointer i
 | [M5 prefill](phase3b_prefill_opt.json) | Full synchronized profiles, isolated kernels, 32K–256K generation, golden replay, 4K restores and default-path comparison |
 | [Packed KV reuse](phase3b_packed_reuse.json) | Paired M5 kernel samples, packed model results through 256K, verification and projections |
 | [NAX scheduling](phase3b_nax_schedule.json) | Packed prefetch, interior bias tiles, paired kernel samples, full runs through 256K and the BF16 control |
+| [Residual fusion](phase3b_residual_fusion.json) | Synchronized expert and residual timings, module equivalence, regression checks and model runs through 256K |
 | [Cleanup smoke test](review_smoke.json) | 4K continuation and synthetic read layouts |
 | [First comparison](verification_ab.json) | Inconclusive due to variation in fixed-length BF16 decode |
 | [Repeat comparison](verification_final.json) | Three valid pairs with both stopping policies and synthetic 128K reads |

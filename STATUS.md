@@ -586,3 +586,62 @@ tokens, 4/4 recall and zero swapouts. The committed default-path
 comparison passed with two valid pairs. BF16 and 8-bit fixed-length
 decode rates changed by +0.29% and +0.22% respectively. EOS-aware rates
 changed by +0.47% and +0.38%. No expert or residual changes were made.
+
+## Phase 3B.2 follow-up 3 — Expert gathers and residual fusion
+
+[Step 3 measurements](results/phase3b_residual_fusion.json) compare
+`9270f1f` to `39dee37`. The fused path uses a token-axis gather for sorted
+expert inputs. Expert routing, quantized projections and activation stay
+unchanged. The loop controller casts each normalized input before joining
+the pair, then compiles the two gates and the message blend together.
+A four-tap convolution reads previous history directly, rounds the skip
+result to BF16 before the residual add, and writes three FP32 history rows
+to a separate allocation. This avoids keeping entire prefill chunks alive
+through small cache views. Decode, masked and speculative convolution
+retain the original implementation.
+
+### Synchronized first chunk
+
+Medians of four warm trials on 1,024 tokens, 8-bit KV. Timings include
+profiling barriers. Total includes other work. Residual mixing itself
+was unchanged. In separate seven-sample probes, the expert input gather
+fell from 0.531 to 0.330 ms on NVFP4 layer 6 and from 0.540 to 0.320 ms on
+MXFP8 layer 23. The three expert projections still dominate MoE time.
+
+| Component | Before ms | After ms | Speedup |
+|---|---:|---:|---:|
+| Short convolutions | 92.38 | 23.64 | 3.91× |
+| Residual mixing | 117.52 | 105.11 | 1.12× |
+| MoE | 445.02 | 425.86 | 1.05× |
+| Message controllers | 118.85 | 83.93 | 1.42× |
+| Whole chunk | 1198.68 | 1033.52 | 1.16× |
+
+### Full-model results
+
+One warm fused run per case and revision, 256 greedy tokens. The previous
+32K BF16 run was unusually slow. Step 2's additional two-trial median was
+35.18 s, so the Step 3 reduction against that median is about 2%.
+
+| KV | Context | TTFT seconds | Reduction | Prefill tok/s | Decode tok/s | Metal GiB | RSS GiB | Swapouts | Recall | Matching IDs |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| BF16 | 32K | 37.42 → 34.49 | 7.84% | 948.3 | 27.45 | 19.868 | 16.540 | 0 | 4/4 | 256/256 |
+| BF16 | 128K | 176.86 → 166.45 | 5.89% | 787.0 | 21.24 | 22.833 | 16.644 | 0 | 4/4 | 256/256 |
+| 8-bit | 32K | 34.54 → 30.94 | 10.41% | 1057.1 | 28.08 | 19.386 | 16.541 | 0 | 4/4 | 256/256 |
+| 8-bit | 128K | 174.77 → 160.88 | 7.95% | 814.2 | 22.15 | 20.944 | 16.650 | 0 | 4/4 | 256/256 |
+| 8-bit | 256K | 441.82 → 416.07 | 5.83% | 629.9 | 17.33 | 23.062 | 17.128 | 0 | 4/4 | 256/256 |
+
+At 256K, peak Metal fell from 24.73 to 23.06 GiB. Fitting seconds per
+token against the actual 128K and 256K prompt sizes gives 20.16 minutes
+at 512K and 65.45 minutes at 1M. Adding 17 KiB per token gives estimated
+peaks of 27.31 and 35.81 GiB. The 512K estimate is still above 20 minutes,
+so neither larger case was run.
+
+All 72 tests passed. In a separate two-chunk run, 480 individual outputs
+and all convolution histories matched the pinned modules exactly.
+Both attention paths passed both 4K SSD reload modes with exact bytes,
+256 matching tokens, 4/4 recall and zero swapouts for each KV format.
+Reference goldens passed 10/10. All ten fused sequences matched Step 2,
+including the existing failure on code-sql at index 37 (margins 0.017000
+reference and 0.083284 fused). The default-path regression check passed
+with two valid pairs. Fixed-length decode changed by −0.32% BF16 and
++0.27% packed. EOS-aware decode changed by +0.58% and −0.18%.

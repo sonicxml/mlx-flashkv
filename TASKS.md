@@ -9,6 +9,6 @@
 - [ ] Resolve the remaining code-sql flip at index 37 before changing the default.
 - [x] Share unpacked KV tiles across packed global prefix queries. Verify all 256 generated tokens through 256K.
 - [x] Measure NAX scheduling separately. Check packed prefetch, bias tiles and the 32K BF16 slowdown.
-- [ ] Reduce repeated expert and loop memory traffic.
+- [x] Reduce repeated expert and loop memory traffic.
 - [ ] Repeat both cold reload modes at 256K with the optimized runtime. Verify zero swapouts across the whole case.
 - [ ] Revisit 512K when projected prefill falls below 20 minutes. Leave working-set headroom before a full 1M run.
