@@ -9,6 +9,7 @@ Git LFS stores the JSON files. Run `git lfs pull` if a file contains a pointer i
 | [Parallel reader](phase3_ssd_io_opt.json) | Verified and unverified cold loads through 128K, with the thread and chunk sweep |
 | [Fused attention](phase3b_fused_attention.json) | Experimental global kernels, golden differences, 256K cold reload and single-visit long probes |
 | [M5 prefill](phase3b_prefill_opt.json) | Full synchronized profiles, isolated kernels, 32K–256K generation, golden replay, 4K restores and default-path comparison |
+| [Packed KV reuse](phase3b_packed_reuse.json) | Paired M5 kernel samples, packed model results through 256K, verification and projections |
 | [Cleanup smoke test](review_smoke.json) | 4K continuation and synthetic read layouts |
 | [First comparison](verification_ab.json) | Inconclusive due to variation in fixed-length BF16 decode |
 | [Repeat comparison](verification_final.json) | Three valid pairs with both stopping policies and synthetic 128K reads |

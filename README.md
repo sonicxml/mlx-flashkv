@@ -1,6 +1,6 @@
 # mlx-flashkv
 
-**Persist an MLX key/value cache on NVMe and resume generation without replaying the prompt.** This MLX extension and benchmark harness targets one million tokens on a single 48 GB Apple Silicon Mac. The experimental [M5 prefill path](results/phase3b_prefill_opt.json) reached **262,061 tokens on Inkling 2 Mini** in 554.05 seconds with 4/4 recall and zero system swapouts.
+**Persist an MLX key/value cache on NVMe and resume generation without replaying the prompt.** This MLX extension and benchmark harness targets one million tokens on a single 48 GB Apple Silicon Mac. The experimental [M5 prefill path](results/phase3b_packed_reuse.json) reached **262,061 tokens on Inkling 2 Mini** in 464.62 seconds with 4/4 recall and zero system swapouts.
 
 At 130,993 tokens, the [8-bit run](results/phase3_ssd_io_opt.json) spent **410.43 s** processing the prompt. Reading and verifying the 2.302 GiB snapshot took **0.874 s**. Including the first newly computed token brought resume time to **1.138 s**.
 
@@ -22,7 +22,7 @@ The project handles one sequence at a time. It uses MLX for execution, mlx-vlm f
 
 ## Measured results
 
-The [optimized prefill measurements](STATUS.md#phase-3b2--long-context-prefill) cover both formats through 128K and packed KV at 256K, with 256 generated tokens each. At 256K the new run used **24.73 GiB** peak Metal and decoded at **17.36 tokens/s**.
+The [optimized prefill measurements](STATUS.md#phase-3b2--long-context-prefill) cover both formats through 128K and packed KV at 256K, with 256 generated tokens each. The subsequent [packed KV reuse run](results/phase3b_packed_reuse.json) at 256K used **24.73 GiB** peak Metal and decoded at **16.97 tokens/s**.
 
 The earlier [Phase 3B measurements](results/phase3b_fused_attention.json) extend cold reload to 256K. The 8-bit run took **1,151.36 s** to prefill, peaked at **24.74 GiB** Metal and decoded at **15.96 tokens/s**. Verified restore took **1.625 s** at 2.92 GB/s and resumed in **1.850 s**. Both reload modes were byte-exact, matched 256/256 tokens and recalled 4/4 with zero reload swapouts. Prefill recorded **39,589 system swapouts**. See [the scaling table and gate details](STATUS.md#phase-3b-experimental-fused-global-attention).
 
@@ -130,7 +130,7 @@ For additional options run `uv run python -m bench.run --help`. The optional oML
 
 ## Limitations and roadmap
 
-**Global attention still takes quadratic prefill time.** Fused mode uses fixed 1,024-token auto chunks and ignores the global mask budget. At 128K fused 8-bit took 201.93 s at 22.60 GiB peak Metal. BF16 took 177.14 s at 24.49 GiB. The packed 512K projection is 28.5 minutes. At 1M, estimated peak Metal is 37.48 GiB against a 37.44 GiB recommended working set. Full-model runs stop at 256K.
+**Global attention still takes quadratic prefill time.** Fused mode uses fixed 1,024-token auto chunks and ignores the global mask budget. At 128K fused 8-bit took 180.77 s at 22.60 GiB peak Metal. BF16 took 177.14 s at 24.49 GiB. The packed 512K projection is 22.4 minutes. At 1M, estimated peak Metal is 37.48 GiB against a 37.44 GiB recommended working set. Full-model runs stop at 256K.
 
 **The 1M estimate covers global KV only.** At [17 KiB per token](SPEC.md), one million tokens need 17.4 GB of 8-bit global KV including scales and biases. At the roughly 10–11.4 GB/s seen in the 128K raw read sweep, the data transfer alone would take about 1.5–2 seconds. This extrapolation excludes verification, other session state and decode. Neither a 1M prefill nor a 1M restore has been demonstrated.
 

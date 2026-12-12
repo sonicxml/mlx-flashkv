@@ -7,6 +7,8 @@
 - [x] Accelerate M5 global and sliding prefill and reduce temporary MoE traffic.
 - [x] Repeat 256K 8-bit generation with a bounded buffer cache. Zero swapouts and 4/4 recall.
 - [ ] Resolve the remaining code-sql flip at index 37 before changing the default.
-- [ ] Reduce packed-prefix unpacking cost and repeated expert/loop memory traffic.
+- [x] Share unpacked KV tiles across packed global prefix queries. Verify all 256 generated tokens through 256K.
+- [ ] Measure NAX load and matrix scheduling changes separately.
+- [ ] Reduce repeated expert and loop memory traffic.
 - [ ] Repeat both cold reload modes at 256K with the optimized runtime. Verify zero swapouts across the whole case.
 - [ ] Revisit 512K when projected prefill falls below 20 minutes. Leave working-set headroom before a full 1M run.

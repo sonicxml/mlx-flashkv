@@ -441,3 +441,56 @@ at 3.80 / 5.33 s and sliding attention at 2.39 / 2.33 s. MoE took
 alone improved in isolation, but whole MoE timing did not consistently
 improve. Prioritize expert projection throughput and loop-state traffic
 at 32K, then packed prefix reuse as contexts grow.
+
+## Phase 3B.3 — Packed KV reuse
+
+Starting at 3a77f02, the packed global prefix at 5783351 unpacks a
+32-key K/V tile once per threadgroup. Eight or sixteen SIMD groups
+share 16 KiB of threadgroup memory across 128 or 256 query rows within
+one head. XOR permutation of 16-channel blocks spreads matrix reads
+across memory banks. Short queries below 128 rows and the biased tail
+retain direct loads. The BF16, sliding, MoE and decode algorithms are
+unchanged. An alternative that unpacked 2,048 keys per dispatch reached
+similar speed but raised measured scratch to about 293 MiB at 128K.
+
+### Isolated prefix and tail together
+
+[Measurements](results/phase3b_packed_reuse.json) use identical seeded
+inputs, Q=1,024, 8-bit affine groups of 64, capacity stride S+1,024 and
+the same GPU lock. The two versions ran in base/candidate/candidate/base
+order with a warm-up and five synchronized calls per block. Each median
+uses ten timings. Full output tensors matched exactly. MLX scratch was
+69,599,500 bytes above live inputs at all three lengths for both versions.
+The last column compares useful QK and PV throughput with the previously
+measured 24.65 TFLOP/s dense BF16 rate.
+
+| Context | Before ms | After ms | Speedup | TFLOP/s | After / dense |
+|---|---:|---:|---:|---:|---:|
+| 32K | 37.49 | 26.87 | 1.40× | 10.83 → 15.11 | 61.3% |
+| 128K | 148.23 | 102.25 | 1.45× | 11.08 → 16.07 | 65.2% |
+| 256K | 305.78 | 204.48 | 1.50× | 10.77 → 16.10 | 65.3% |
+
+### Full model with 8-bit global KV
+
+One warmed run per context, 256 greedy tokens. The baseline is the
+preceding Phase 3B.2 report. The final column compares token IDs against
+those runs. Candidate decode rates varied by −1.3% to −5.0% from the
+previous runs. Decode uses separate code and these single trials cannot
+establish a decode regression.
+
+| Context | TTFT seconds | Speedup | Prefill tok/s | Decode tok/s | Peak Metal GiB | RSS GiB | Swapouts | Recall | Matching tokens |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32K | 36.03 → 35.42 | 1.02× | 923.3 | 27.64 | 21.008 | 16.160 | 0 | 4/4 | 256/256 |
+| 128K | 201.93 → 180.77 | 1.12× | 724.6 | 21.03 | 22.601 | 16.301 | 0 | 4/4 | 256/256 |
+| 256K | 554.05 → 464.62 | 1.19× | 564.0 | 16.97 | 24.726 | 16.541 | 0 | 4/4 | 256/256 |
+
+The same two-point linear-plus-quadratic fit at the actual 128K and 256K
+prompt lengths projects 22.36 minutes at 512K and 72.19 minutes at 1M.
+The projected peaks remain 28.98 and 37.48 GiB. Neither length was run.
+
+All 66 tests passed. Reference integration passed 10/10 goldens and both
+4K snapshot formats. The separate fused BF16 gate still failed on
+`code-sql` (9/10), with every generated sequence unchanged from Phase 3B.2.
+The paired default-path comparison passed with two valid pairs. Fixed-length
+decode changed by +0.10% BF16 and +1.45% packed, and EOS-aware decode
+by −0.61% and −0.46% respectively. This comparison uses reference attention.
