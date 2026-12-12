@@ -645,3 +645,137 @@ including the existing failure on code-sql at index 37 (margins 0.017000
 reference and 0.083284 fused). The default-path regression check passed
 with two valid pairs. Fixed-length decode changed by −0.32% BF16 and
 +0.27% packed. EOS-aware decode changed by +0.58% and −0.18%.
+
+## Phase 3B.2 follow-up 4 — Experimental sampled prefill
+
+Step 3 (`e303f5d`) is the full-attention baseline. Sampled prefill is a
+separate opt-in experiment. The reference default and fused policy still
+read all relevant keys. Scores are approximate on sampled steps and the
+stored hidden states can change. An exact restore preserves those changes.
+
+The [first experiment](results/phase3b_sampled_tiles.json) at `7211737`
+kept 16,384 prefix keys. It took a contiguous 32-key tile from the
+center of each of 256 equally spaced regions in the distant middle.
+At 128K it took 128.87 s BF16 and 126.06 s packed, with only 2/4 and
+3/4 recall respectively. At 256K it took 250.26 s packed with 2/4.
+This policy was rejected. Its 32K SSD roundtrips passed in both formats.
+
+The [second experiment](results/phase3b_strided_prefill.json) at `7f004a0`
+keeps up to 32,768 keys from the zero-bias prefix. It always includes the
+first 1,024 keys and the most recent 7,168 in that prefix. For longer
+prefixes it divides the middle into 768 groups of whole tiles and each
+group into 32 equal intervals. Each query head takes one key per interval
+at one sixth, one half or five sixths of its width, rounded down. The
+three heads sharing a KV head use different phases where possible. Adding
+log2(interval width) to base-two logits gives each sampled key its
+interval's weight. This improved 128K results to 4/4 in both formats, but at 256K the 272.78 s packed run still recalled
+only 3/4. The 40K reload tests passed in both formats.
+
+The [coverage experiment](results/phase3b_sampled_coverage.json) at
+`5535bed` keeps the strided approach and adjusts the sample count to
+the available history. With M complete 32-key tiles between dense edges,
+use ceil(M/3) groups, clamped between 768 and 2,816. This keeps the
+interval width at three or less through 272K prefix keys. Together the
+three sibling query heads then read every distant key, each with its
+own query and weights. This does not reproduce dense attention for
+any single head. Beyond 272K the fixed budget of 96K prefix reads
+per head can omit keys from all siblings. The kernel calculates indices
+in registers. Storage and positions in the KV cache are unchanged.
+
+Sliding layers, the bias band, causal edges and sink remain dense.
+Every chunk overlapping the last 1,024 prompt tokens and every decode
+step reads all available global keys. At fixed chunk size, the sampled
+work per middle chunk is bounded. The constant number of full trailing
+chunks adds linear work in prompt length. Global KV storage still grows
+linearly. The extension is M5-only and never selected automatically.
+
+### Isolated global calls
+
+Medians of ten synchronized timings per shape and variant at Q=1,024.
+One warm-up and five samples per block in Step 3, current dense, sampled,
+sampled, current dense, Step 3 order. The speedup compares sampled to
+Step 3. Relative L2 divides the norm of the output difference by the norm
+of the Step 3 output on the same seeded random tensors. It does not
+predict retrieval accuracy. Current dense outputs were byte-identical
+to Step 3. Scratch above live inputs was 69,599,500 bytes at Step 3 and 69,599,508 bytes in both current modes
+at all four lengths. The 512K entries are isolated calls.
+
+| KV | Keys | Step 3 ms | Current dense ms | Sampled ms | Speedup | Relative L2 |
+|---|---:|---:|---:|---:|---:|---:|
+| BF16 | 32K | 24.62 | 24.57 | 24.60 | 1.00× | 0.0000 |
+| BF16 | 128K | 97.62 | 97.43 | 39.65 | 2.46× | 0.0051 |
+| BF16 | 256K | 199.66 | 199.94 | 73.95 | 2.70× | 0.0049 |
+| BF16 | 512K | 397.79 | 398.22 | 78.91 | 5.04× | 0.0069 |
+| 8-bit | 32K | 24.97 | 25.08 | 25.05 | 1.00× | 0.0000 |
+| 8-bit | 128K | 95.82 | 96.14 | 39.82 | 2.41× | 0.0051 |
+| 8-bit | 256K | 190.29 | 190.48 | 73.19 | 2.60× | 0.0049 |
+| 8-bit | 512K | 385.34 | 385.74 | 79.17 | 4.87× | 0.0070 |
+
+### Full-model results
+
+One warmed run per shape with 256 fixed greedy tokens. The comparison
+uses the Step 3 model measurements. Matching IDs compares corresponding
+positions. The first difference uses zero-based indexing. Recall counts
+correct name/code pairs anywhere in the generated text, including reasoning.
+Both 32K prompts are shorter than the sampling threshold and therefore
+serve as dense controls.
+
+| KV | Context | TTFT seconds | Reduction | Prefill tok/s | Decode tok/s | Metal GiB | RSS GiB | Swapouts | Recall | Matching IDs | First difference |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BF16 | 32K | 34.49 → 33.57 | 2.66% | 974.2 | 27.59 | 19.868 | 16.540 | 0 | 4/4 | 256/256 | — |
+| BF16 | 128K | 166.45 → 142.32 | 14.50% | 920.4 | 21.38 | 22.833 | 16.647 | 0 | 4/4 | 149/256 | 149 |
+| 8-bit | 32K | 30.94 → 30.95 | -0.05% | 1056.7 | 28.00 | 19.386 | 16.541 | 0 | 4/4 | 256/256 | — |
+| 8-bit | 128K | 160.88 → 138.42 | 13.96% | 946.4 | 22.16 | 20.944 | 16.645 | 0 | 4/4 | 46/256 | 45 |
+| 8-bit | 256K | 416.07 → 305.22 | 26.64% | 858.6 | 17.34 | 23.062 | 17.154 | 0 | 4/4 | 50/256 | 50 |
+| 8-bit | 512K | — → 684.45 | — | 765.9 | 11.79 | 27.364 | 16.178 | 0 | 4/4 | — | — |
+
+The optional 512K run used 524,232 prompt tokens. No dense model run
+was attempted at 512K. All six final sampled-mode cases had zero
+swapouts and no other seven-digit numbers. The 512K case recorded
+239,726 compressions and 280 swapins system-wide.
+
+### Additional validation
+
+A separate 8-bit 128K prompt generated with seed 2026 contained 130,971
+tokens. The current dense run took 159.66 s and the sampled run took
+137.35 s. Both found all four pairs, generated no other seven-digit
+numbers and recorded zero swapouts. The original 128K and 256K cases
+informed policy selection. These synthetic checks cannot establish
+general retrieval or generation quality.
+
+All 77 tests passed, including the independent weighted FP32 oracle,
+coverage and scratch tests, snapshot isolation and failure cleanup.
+Reference integration passed the short 10/10 golden and 4K reload gates.
+All ten sampled-mode golden sequences matched the Step 3 outputs, with
+the same 9/10 result and code-sql disagreement at index 37 (margins
+0.017000 and 0.083284). The short prompts never activate sampling.
+
+The 40K sampled tests exercised both cold reload modes and both KV
+formats, with exact bytes, 256 matching continuation tokens, 4/4 recall,
+forced EOS rollback and zero swapouts. Only sampled snapshots use
+the new magic and policy tag. All three Step 4 default-path comparisons
+passed with two valid pairs each. On the last revision, fixed-length
+decode changed by −0.33% BF16 and −0.05% packed, EOS-aware decode by
+−0.30% and −0.35%. These checks use reference attention. Kernel and
+model comparisons above use Step 3 as the baseline.
+
+### Projection method
+
+The initial fit used the 8-bit 128K and 256K results, a linear cost per
+token and a cost per evaluated causal query/key pair. The pair count
+includes the 96K cap and the full chunks overlapping the final 1,024
+queries. This predicted 11.29 minutes at 512K and 23.73 minutes at 1M.
+Peak estimates add 17 KiB per token. The estimates do not include
+thermal throttling, swap or other memory pressure.
+
+The measured 512K time was 11.41 minutes. Anchoring the incremental
+estimate at that measurement gives **23.81 minutes and 35.86 GiB**
+for 1,048,576 tokens. This leaves only about 1.58 GiB under the
+recommended Metal working set. The 1M case was not run.
+
+To reproduce the optional sampled run on the benchmark Mac, use
+
+```sh
+uv run python -m bench.run --engine inkling-kv --attention sampled \
+    --kv-bits 8 --needle --contexts 524288 --decode-tokens 256
+```

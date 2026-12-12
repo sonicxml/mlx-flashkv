@@ -16,6 +16,14 @@ and all nonempty conv slots, including conv state on global visits. Per-visit
 metadata records class, capacity/window, logical offset, end and written positions,
 and empty conv slots. Rings resume in their original physical layout.
 
+Experimental sampled prefill uses the same layout with a distinct
+eight-byte magic, `INKKVS01`. The JSON also contains `sampled_policy`
+with the algorithm revision and effective chunk size. For example, the
+current auto policy uses `coverage-v1-chunk-1024`. Sampled and ordinary
+snapshots cannot be interchanged. A policy or chunk-size mismatch also
+fails when payload verification is disabled. Older readers reject the
+sampled magic. The restore reproduces the saved approximate states.
+
 Save writes a uniquely named sibling `.tmp` file with mandatory macOS F_NOCACHE, full-fsyncs,
 then atomically replaces the destination. Read also requires F_NOCACHE and
 never silently falls back to cached reads. Unsupported platforms raise the

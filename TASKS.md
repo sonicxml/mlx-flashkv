@@ -11,4 +11,7 @@
 - [x] Measure NAX scheduling separately. Check packed prefetch, bias tiles and the 32K BF16 slowdown.
 - [x] Reduce repeated expert and loop memory traffic.
 - [ ] Repeat both cold reload modes at 256K with the optimized runtime. Verify zero swapouts across the whole case.
-- [ ] Revisit 512K when projected prefill falls below 20 minutes. Leave working-set headroom before a full 1M run.
+- [x] Compare tile, strided and adaptive sampling against full attention. Keep approximation opt-in.
+- [x] Run sampled 512K 8-bit generation. Verify 4/4 recall, zero swapouts and bounded scratch.
+- [ ] Evaluate sampled prefill on broader long-document tasks beyond synthetic recall.
+- [ ] Check working-set headroom and quality beyond the sampling cap before a full 1M run.

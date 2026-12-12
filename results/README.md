@@ -12,6 +12,9 @@ Git LFS stores the JSON files. Run `git lfs pull` if a file contains a pointer i
 | [Packed KV reuse](phase3b_packed_reuse.json) | Paired M5 kernel samples, packed model results through 256K, verification and projections |
 | [NAX scheduling](phase3b_nax_schedule.json) | Packed prefetch, interior bias tiles, paired kernel samples, full runs through 256K and the BF16 control |
 | [Residual fusion](phase3b_residual_fusion.json) | Synchronized expert and residual timings, module equivalence, regression checks and model runs through 256K |
+| [Tile sampling](phase3b_sampled_tiles.json) | Rejected 16K prefix policy and recall failures at 128K and 256K |
+| [Strided sampling](phase3b_strided_prefill.json) | Fixed 32K policy, 40K restores and remaining 256K recall miss |
+| [Adaptive sampling](phase3b_sampled_coverage.json) | Opt-in prefill through 512K, 128K independent seed, drift from full attention, reloads and 1M estimate |
 | [Cleanup smoke test](review_smoke.json) | 4K continuation and synthetic read layouts |
 | [First comparison](verification_ab.json) | Inconclusive due to variation in fixed-length BF16 decode |
 | [Repeat comparison](verification_final.json) | Three valid pairs with both stopping policies and synthetic 128K reads |
