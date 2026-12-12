@@ -9,9 +9,9 @@ from functools import cache
 
 import mlx.core as mx
 
-# Sampled prefill represents the fully visible prefix with 512 tiles.
+# Sampled prefill represents the fully visible prefix with 1024 tiles.
 # The learned bias band and causal tail are always processed in full.
-PREFIX_TILES = 512
+PREFIX_TILES = 1024
 
 _HEADER = r"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -109,26 +109,29 @@ threadgroup bfloat4 keys[reuse ? 1024 : 1], values[reuse ? 1024 : 1];
 // The two barriers still protect the single shared pair of K/V tiles.
 constexpr int chunks = 1024 / (2*BQ);
 bfloat4 nextK[chunks], nextV[chunks];
-auto prefetch = [&](int start) {
+auto prefetch = [&](int2 location) {
     #pragma clang loop unroll(full)
     for (int i=0;i<chunks;++i) {
         int z=thread_index_in_threadgroup+i*2*BQ;
-        int j=start+z/32, d=4*(z%32);
+        int j=location.x+(z/32)*location.y, d=4*(z%32);
         nextK[i]=read4(K,kv*K_strides[1],j,d,false /* KQ */);
         nextV[i]=read4(V,kv*V_strides[1],j,d,false /* VQ */);
     }
 };
-// Map logical tiles to (physical key offset, multiplicity). Preserve
-// the first 32 and last 224 tiles. Divide the middle into 256 disjoint
-// strata and take the center tile of each. No gather buffer is needed.
+// Map a logical tile to (start, stride). Keep the first 32 and last
+// 224 tiles. Each of the 768 middle tiles represents 32 equal-width
+// strata. Sample one key in each, varying the phase across GQA heads.
+// Stride is also the number of keys represented by each sample.
 auto locate = [&](int pos) -> int2 {
     if constexpr (Sampled) {
         int tile = pos/32;
-        if (tile>=288) return int2(offset[1]-Limit+pos,1);
+        if (tile>=800) return int2(offset[1]-Limit+pos,1);
         if (tile>=32) {
             int middle = offset[1]/32-256;
-            int left = (tile-32)*middle/256, right = (tile-31)*middle/256;
-            return int2(1024+32*((left+right)/2),right-left);
+            int left = (tile-32)*middle/768, right = (tile-31)*middle/768;
+            int stride = right-left;
+            int phase = ((h%3)*2+1)*stride/6;
+            return int2(1024+32*left+phase,stride);
         }
     }
     return int2(pos,1);
@@ -156,7 +159,7 @@ auto consume = [&](int pos, bool tail) {
         for (int i=0;i<4;++i) {
             int j = row+i*8, c = d*16+col;
             key[i] = reuse ? keys[tile_index(j,c)]
-                           : read4(K,kv*K_strides[1],start+j,c,tail /* KQ */);
+                           : read4(K,kv*K_strides[1],start+j*location.y,c,tail /* KQ */);
         }
         bfloat4 sq[2] = {q0[d*4], q1[d*4]};
         product<true>(sq,key,tile);
@@ -211,7 +214,7 @@ auto consume = [&](int pos, bool tail) {
     }
 
     if constexpr (reuse) {
-        if (pos+32<stop) prefetch(locate(pos+32).x);
+        if (pos+32<stop) prefetch(locate(pos+32));
     }
     simdgroup_barrier(mem_flags::mem_none);
     #pragma clang loop unroll(full)
@@ -226,14 +229,14 @@ auto consume = [&](int pos, bool tail) {
             for (int i=0;i<4;++i) {
                 int j = u*16+row+(i%2)*8, c = d*32+(i/2)*16+col;
                 value[i] = reuse ? values[tile_index(j,c)]
-                                 : read4(V,kv*V_strides[1],start+j,c,tail /* VQ */);
+                                 : read4(V,kv*V_strides[1],start+j*location.y,c,tail /* VQ */);
             }
             product<false>(tile+u*2,value,out+d*4);
         }
     }
 };
 if constexpr (Prefix) {
-    if constexpr (reuse) prefetch(0);
+    if constexpr (reuse) prefetch(locate(0));
     for (int j=0;j<stop;j+=32) consume(j,false);
 } else {
     int j=max(offset[1],min(lo,end/32*32));

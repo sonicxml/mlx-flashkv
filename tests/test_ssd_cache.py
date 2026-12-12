@@ -255,11 +255,11 @@ class SSDCacheTests(unittest.TestCase):
 
     def test_sampled_snapshot_isolation(self):
         cache = self.make_cache(None)
-        sampled = {**self.identity, "sampled_policy": "stratified-v1-chunk-1024"}
+        sampled = {**self.identity, "sampled_policy": "strided-v1-chunk-1024"}
         save(self.path, cache, mx.array([42]), sampled)
         self.assertEqual(self.path.read_bytes()[:8], b"INKKVS01")
         load(self.path, sampled)
-        for expected in (self.identity, {**sampled, "sampled_policy": "stratified-v1-chunk-512"}):
+        for expected in (self.identity, {**sampled, "sampled_policy": "strided-v1-chunk-512"}):
             with self.assertRaises(SnapshotMismatchError):
                 load(self.path, expected, verify=False)
         save(self.path, cache, mx.array([42]), self.identity)

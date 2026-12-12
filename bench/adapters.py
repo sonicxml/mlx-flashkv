@@ -553,7 +553,7 @@ class InklingKVAdapter(MlxAdapter):
 
         if self.attention == "sampled":
             chunk = 1024 if self.prefill_chunk == "auto" else int(self.prefill_chunk)
-            identity["sampled_policy"] = f"stratified-v1-chunk-{chunk}"
+            identity["sampled_policy"] = f"strided-v1-chunk-{chunk}"
         return identity
 
     def save_kv(self, path):

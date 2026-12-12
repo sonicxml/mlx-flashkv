@@ -87,10 +87,10 @@ class FusedTests(unittest.TestCase):
     @unittest.skipUnless(supports_mpp(), "requires M5 cooperative tensors")
     def test_stratified_prefix(self):
         mx.random.seed(52)
-        # The first two cases straddle the 512-tile cutoff. The others
+        # The first two cases straddle the 1024-tile cutoff. The others
         # exercise unequal bin sizes and both packed tile widths.
         for cls in (GlobalKVCache, GlobalQuantizedKVCache):
-            for tiles, n in ((512, 17), (513, 17), (1117, 129), (767, 385)):
+            for tiles, n in ((1024, 17), (1025, 17), (2137, 129), (1883, 385)):
                 with self.subTest(cache=cls.__name__, tiles=tiles, n=n):
                     offset = 32 * tiles + 1023 + 7
                     s = offset + n
@@ -102,23 +102,23 @@ class FusedTests(unittest.TestCase):
                     sinks = random(1, 24, n) + 10
                     args = (q, k, v, r, w)
                     out = attention(*args, sinks=sinks, offset=offset, sampled=True)
-                    if tiles == 512:
+                    if tiles == 1024:
                         dense = attention(*args, sinks=sinks, offset=offset)
                         self.assertTrue(mx.array_equal(out, dense).item())
                     # Independently weight the full FP32 score matrix. This
-                    # includes zero mass for every omitted tile.
-                    mass = [1] * 32
-                    for i in range(256):
-                        size = (tiles - 256) * (i + 1) // 256 - (tiles - 256) * i // 256
-                        group = [0] * size
-                        group[size // 2] = size
-                        mass.extend(group)
-                    mass.extend([1] * 224)
-                    self.assertEqual(len(mass), tiles)
-                    self.assertEqual(sum(mass), tiles)
-                    weights = mx.concatenate(
-                        [mx.repeat(mx.array(mass), 32), mx.ones((s - tiles * 32,))]
-                    )
+                    # includes zero mass for every omitted key.
+                    heads = []
+                    for h in range(3):
+                        mass = [1] * 1024
+                        for i in range(768):
+                            size = (tiles - 256) * (i + 1) // 768 - (tiles - 256) * i // 768
+                            group = [0] * size
+                            group[int((h + 0.5) * size / 3)] = size
+                            mass.extend(group * 32)
+                        mass.extend([1] * (s - len(mass)))
+                        self.assertEqual(sum(mass), s)
+                        heads.append(mass)
+                    weights = mx.array(heads * 8, mx.float32)[None, :, None, :]
                     for start in (0, n - 2):
                         rows = slice(start, start + 2)
                         ref = reference(
@@ -139,7 +139,7 @@ class FusedTests(unittest.TestCase):
     def test_sampled_scratch(self):
         for cls in (GlobalKVCache, GlobalQuantizedKVCache):
             peaks = []
-            for s in (32768, 65536):
+            for s in (40960, 81920):
                 n = 129
                 k, v = cls(s + 11).update_and_fetch(random(1, 8, s, 128), random(1, 8, s, 128))
                 q, r, w, sinks = (
