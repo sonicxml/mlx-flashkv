@@ -18,6 +18,8 @@ Two decisions shape the restore path. First, instead of a buffered `mx.load()` o
 2. **SSD snapshots · implemented.** The generic [slab reader](inkling_kv/slab_io.py) uses `F_NOCACHE` and parallel `os.preadv` into page-aligned anonymous memory. By default, per-tensor and whole-payload SHA-256 checks overlap reads. The [Inkling snapshot layer](inkling_kv/ssd_cache.py) restores the physical rings, global allocations, convolution state, logical positions and pending token. Saves sync a temporary file before atomically replacing the destination. See the [v1 format](inkling_kv/SSD_FORMAT.md).
 3. **Fused Metal attention · experimental.** The [Metal kernels](inkling_kv/fused_attention.py) compute relative bias and the query-dependent sink while streaming BF16 or packed 8-bit global KV. On M5, [prefill](inkling_kv/prefill.py) also fuses sliding attention and [expert reduction](inkling_kv/experts.py). Add `--attention fused` to an `inkling-kv` run. Reference stays the default because fused passed 9/10 greedy goldens.
 4. **Sampled global prefill · approximate.** Select `--engine inkling-kv --attention sampled` on M5 to bound work over distant keys. This changes long-prompt outputs. It keeps the bias window, trailing prompt chunks and decode dense, but stored KV can differ from full attention. [Sampled snapshots](inkling_kv/SSD_FORMAT.md) require a matching policy and chunk size.
+5. **Two-pass prefill · research only.** On M5, `--attention folded` skips one loop pass on sampled body chunks. [It lost three of four pairs at 256K](results/phase3b_folded.json). Keep the default for reference output.
+6. **Shared document prefix.** [Reuse complete chunks](#ask-several-questions-about-one-document) across serial questions. With 8-bit full-history fused attention at 128K, the first question took 159.58 seconds. A follow-up took 1.74 seconds versus 161.99 seconds independently, with matching cache payloads and 256 tokens.
 
 The project handles one sequence at a time. It uses MLX for execution, mlx-vlm for model loading and forward passes, and a Transformers tokenizer. It provides cache management and benchmarking, with no serving or request scheduling layer.
 
@@ -105,6 +107,39 @@ with GpuLock():
 
 Keep the expected prompt hash separately from the snapshot. Verification is enabled by default. Checksums detect corruption, but they do not authenticate the file. Treat snapshots as sensitive session data and load only files you trust.
 
+## Ask several questions about one document
+
+Use a loaded `InklingKVAdapter` under the same GPU lock as above. Supply
+the common **token IDs after chat formatting**. Each call still takes the
+full prompt. This example uses two different questions and returns to the
+first. Use `attention="fused"` for full-history attention.
+
+```python
+a = adapter.encode_chat(document + "\n\nWhich cities are mentioned?")
+b = adapter.encode_chat(document + "\n\nWhich dates are mentioned?")
+shared = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+with adapter.shared_prefix(a[:shared], reserve=4096):
+    first = adapter.generate(a, 256)
+    second = adapter.generate(b, 256)
+    again = adapter.generate(a, 256)
+```
+
+The first question pays full prefill cost. Subsequent calls reuse whole
+chunks, validate the reused IDs and replay the suffix. Leave at least one
+token after the aligned boundary for logits. Sampled and folded modes also
+exclude the final 1,024 tokens from eligibility. Reserve covers the suffix
+beyond the supplied common prefix plus at least 1,024 decode slots or
+`max_tokens + 1`, whichever is larger. A mismatch or overflow raises an
+error. Use serial calls on one adapter and keep its configuration fixed.
+`reset()` drops the checkpoint. Exiting the context retains the latest
+sequence. A snapshot saves that sequence alone.
+
+`result.extra["reused_tokens"]` counts skipped prompt rows. Prefill throughput
+counts only rows actually processed. Reproduce the [same-mode comparison](results/phase3b_prefix_reuse.json)
+with `uv run python -m bench.prefix_probe --kv-bits 8 --contexts 32768 131072 --out results/raw/reuse.json`.
+This benchmark writes and removes temporary snapshots to compare the entire
+payload. Their I/O is outside prefill timing.
+
 ## Verification
 
 | Command | Coverage |
@@ -131,7 +166,7 @@ For additional options run `uv run python -m bench.run --help`. The optional oML
 
 ## Limitations and roadmap
 
-**Full global attention still takes quadratic prefill time.** Fused and sampled modes use 1,024-token auto chunks. For 8-bit KV the full-history projection is 65.45 minutes at 1M. Sampled mode caps the zero-bias prefix at 96K keys per query head. Beyond 272K prefix keys some positions can be omitted by every head sharing the same KV. The measured 512K run peaked at 27.36 GiB Metal. The sampled 1M projection is 23.81 minutes at 35.86 GiB, close to the recommended working set of 37.44 GiB.
+**Full global attention still takes quadratic prefill time.** Fused, sampled and folded modes use 1,024-token auto chunks. For 8-bit KV the full-history projection is 65.45 minutes at 1M. Sampled mode caps the zero-bias prefix at 96K keys per query head. Beyond 272K prefix keys some positions can be omitted by every head sharing the same KV. The measured 512K run peaked at 27.36 GiB Metal. The sampled 1M projection is 23.81 minutes at 35.86 GiB, close to the recommended working set of 37.44 GiB.
 
 **Raw read estimates cover global KV only.** At [17 KiB per token](SPEC.md), one million tokens need 17.4 GB of 8-bit global KV including scales and biases. At the roughly 10–11.4 GB/s seen in the 128K raw read sweep, the data transfer alone would take about 1.5–2 seconds. This extrapolation excludes verification, other session state and decode. Neither a 1M prefill nor a 1M restore has been demonstrated.
 

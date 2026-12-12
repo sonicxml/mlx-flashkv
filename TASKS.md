@@ -15,3 +15,6 @@
 - [x] Run sampled 512K 8-bit generation. Verify 4/4 recall, zero swapouts and bounded scratch.
 - [ ] Evaluate sampled prefill on broader long-document tasks beyond synthetic recall.
 - [ ] Check working-set headroom and quality beyond the sampling cap before a full 1M run.
+- [x] Test one and two passes on document body chunks. Record the 256K two-pass failure and retain the reference default.
+- [x] Verify serial prefix reuse against independent prefill, including exact cache payloads and 256 tokens through 128K.
+- [ ] Test diverse questions, long variable suffixes and multi-document workloads before generalizing the reuse results.

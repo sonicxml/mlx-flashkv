@@ -779,3 +779,94 @@ To reproduce the optional sampled run on the benchmark Mac, use
 uv run python -m bench.run --engine inkling-kv --attention sampled \
     --kv-bits 8 --needle --contexts 524288 --decode-tokens 256
 ```
+
+## Experimental two-pass document prefill
+
+[Folded results](results/phase3b_folded.json) compare `1864216` with the
+adaptive sampled implementation at `5fe9cec`. **Failed 256K recall.**
+This remains an opt-in research mode. Removing two of the three loop
+passes on body chunks produced only 3/4 on both 32K prototype seeds.
+Removing one retained 4/4 on those two prompts and one 128K prototype.
+The timing below uses the committed implementation.
+
+On complete chunks before the final 1,024 prompt tokens, `--attention folded`
+runs two passes through the twelve repeated layers and skips unused logits.
+At the transition, pass three inherits pass two's physical rings, global KV
+and convolution state. Separate graph handles allow independent writes.
+Every chunk touching the last 1,024 tokens and all decode steps run all
+48 visits with full attention. This does not reconstruct the omitted pass.
+Both the hidden states and greedy tokens can differ from sampled prefill.
+
+One run per shape. The comparison uses historical sampled timings, the same
+prompts and 256 fixed greedy tokens. Recall counts name–code pairs before
+EOS, including reasoning. All five runs reached the token limit without EOS,
+with zero swapouts and no extra seven-digit codes. RSS is sampled after
+generation. The last column counts matching token positions against sampled.
+
+| KV | Target | Sampled → folded TTFT (s) | Prefill tok/s | Decode tok/s | Peak Metal GiB | RSS GiB | Recall | IDs |
+|---|---|---|---|---|---|---|---|---|
+| BF16 | 32K | 33.57 → 26.17 | 1249.6 | 27.18 | 19.87 | 16.54 | 4/4 | 32/256 |
+| BF16 | 128K | 142.32 → 107.26 | 1221.3 | 21.20 | 22.83 | 16.65 | 4/4 | 33/256 |
+| 8-bit | 32K | 30.95 → 23.03 | 1420.3 | 27.95 | 19.39 | 16.54 | 4/4 | 33/256 |
+| 8-bit | 128K | 138.42 → 101.75 | 1287.4 | 22.05 | 20.94 | 16.65 | 4/4 | 50/256 |
+| 8-bit | 256K | 305.22 → 223.25 | 1173.8 | 17.35 | 23.06 | 17.12 | **1/4** | 30/256 |
+
+The 256K response repeated filler sentences and recovered only Ophelia's
+code. No 512K folded run followed. A timing fit to 128K and 256K predicts
+8.22 minutes at 512K and 17.24 minutes at 1M. These estimates assume the
+same sampling cap and ignore memory pressure. They give no evidence of
+useful recall. The earlier sampled run remains the largest 4/4 result.
+
+The fast suite passed 80 tests. Integration passed, including reference
+10/10, and two regression pairs passed. The folded golden output matched
+sampled on all ten short prompts, with 9/10 against the independent baseline.
+The `code-sql` flip remains at index 37, with reference margin 0.017000 and
+candidate margin 0.083284. These prompts do not exercise the shortened loop.
+Both 4K KV formats passed both reload modes, 256-token identity, byte
+checks, forced EOS rollback and 4/4 recall with zero swapouts.
+
+## Reuse across questions on the same document
+
+[Prefix results](results/phase3b_prefix_reuse.json) compare fresh and
+shared execution on `9cf456c`. One loaded adapter processes the same
+document with the original question A and a variation B requesting
+alphabetical order. The probe runs B independently, then A, B, A in one
+shared context. All calls use full prompts, matching allocation sizes,
+256 fixed greedy tokens and the same mode within each experiment.
+Each shape was measured once. Only the question suffix changes.
+
+The first shared call builds A and checkpoints the last eligible whole
+chunk. Subsequent calls reuse the global slabs, clear previously appended
+rows and restore the sliding rings and convolution histories. The adapter
+retains the reused IDs on the host for exact validation. Added persistent
+GPU state is bounded by the rings and histories, without a second global
+KV checkpoint. Sampled and folded reserve at least 1,024 trailing tokens
+for dense processing. Branching preserves the selected mode's behavior,
+including any errors already present in it.
+
+Fused 8-bit, full-history attention. The ratio is fresh B divided by
+shared B. Times include the rewind and first-token argmax. Peak Metal,
+RSS and decode rate are for shared B. Snapshot I/O is outside the timing.
+
+| Target | Build A (s) | Fresh B (s) | Shared B (s) | Repeat A (s) | B speedup | Reused / B tokens | Peak GiB | RSS GiB | Decode tok/s |
+|---|---|---|---|---|---|---|---|---|---|
+| 32K | 32.251 | 33.956 | 1.189 | 1.182 | 28.6× | 31,744 / 32,718 | 19.51 | 17.40 | 28.06 |
+| 128K | 159.578 | 161.993 | 1.736 | 1.727 | 93.3× | 130,048 / 131,004 | 21.06 | 19.13 | 22.11 |
+
+Including prompt validation, hashing, tensor setup and cache cleanup,
+B took 33.967 → 1.198 seconds at 32K and 162.005 → 1.750 seconds at
+128K. The 128K build plus one follow-up cost 161.31 seconds of prefill.
+The initial document read still costs full prefill time. Benefits depend
+on branch position and suffix length. Decode still reads full history.
+
+The 4K cases covered BF16 and 8-bit in fused, sampled and folded modes.
+Across those six cases and the two longer ones, both replay comparisons
+per case matched the SHA-256 of all stored tensors (including unused rows
+and pending token) and 256/256 greedy tokens. All 32 generations scored
+4/4 before EOS including reasoning, with zero swapouts. The probe checks
+identity under a changed instruction. Broader question-answering quality remains untested.
+
+The fast suite passed 82 tests. Integration passed, including 10/10
+reference goldens and both snapshot formats. The default-path comparison
+against `1864216` passed with 2 valid pairs. The comparison's synthetic
+128K reads are separate from the real model runs above.

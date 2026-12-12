@@ -19,7 +19,10 @@ and empty conv slots. Rings resume in their original physical layout.
 Experimental sampled prefill uses the same layout with a distinct
 eight-byte magic, `INKKVS01`. The JSON also contains `sampled_policy`
 with the algorithm revision and effective chunk size. For example, the
-current auto policy uses `coverage-v1-chunk-1024`. Sampled and ordinary
+sampled auto policy uses `coverage-v1-chunk-1024` and folded uses
+`coverage-fold2-v1-chunk-1024`. Folded snapshots store all 48 visits after
+the transition to full-depth computation. A shared-prefix session saves only
+the active branch, without the in-memory checkpoint. Sampled and ordinary
 snapshots cannot be interchanged. A policy or chunk-size mismatch also
 fails when payload verification is disabled. Older readers reject the
 sampled magic. The restore reproduces the saved approximate states.
