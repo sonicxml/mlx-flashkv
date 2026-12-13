@@ -1,8 +1,8 @@
 # mlx-flashkv
 
-**Persist an MLX key/value cache on NVMe and resume generation without replaying the prompt.** This MLX extension and benchmark harness targets one million tokens on a single 48 GB Apple Silicon Mac. On M5 Pro, [full-history fused prefill](results/phase3b_residual_fusion.json) processed 262,061 tokens on Inkling 2 Mini in 416.07 seconds. The optional [approximate sampled path](results/phase3b_sampled_coverage.json) processed **524,232 tokens in 684.45 seconds**. Both runs used 8-bit KV, recalled 4/4 pairs and recorded zero system swapouts.
+**Ask questions about a million-token document on a 48 GB Mac.** On M5 Pro, [the full-window test](results/phase3b_million.json) processed a 1,048,268-token document in 24m 7s. Adding the question and generation used all 1,048,576 positions. The 10.20 GiB SSD snapshot reopened with verification in 3.51s. A direct follow-up on the loaded document reached its first token in 2.01s and returned four correct name–code pairs. Peak Metal was 28.42 GiB, with zero system swapouts.
 
-At 130,993 tokens, the [8-bit run](results/phase3_ssd_io_opt.json) spent **410.43 s** processing the prompt. Reading and verifying the 2.302 GiB snapshot took **0.874 s**. Including the first newly computed token brought resume time to **1.138 s**.
+This is one synthetic test using sampled attention and 4-bit KV. The ordinary question found all four pairs in reasoning but ran out of its 256-token budget before a visible answer. Use [direct output](#ask-questions-about-a-long-document) for the short-answer workflow. All 256 tokens of the ordinary response matched on both verified and unverified SSD replay. See [limitations](#limitations-and-roadmap) before relying on approximate inference.
 
 [Measured results](#measured-results) · [Quick start](#quick-start) · [Python example](#save-and-resume-a-session) · [Verification](#verification) · [Roadmap](#limitations-and-roadmap)
 
@@ -14,9 +14,9 @@ Two decisions shape the restore path. First, instead of a buffered `mx.load()` o
 
 ## Architecture
 
-1. **Split KV cache · implemented.** Inkling 2 Mini reuses weights across layer visits. Each visit needs independent state. The [cache](inkling_kv/cache.py) preallocates full-history slabs for 8 global visits and keeps 40 sliding visits in fixed 1,024-row BF16 rings. Global KV can use BF16 or affine 8-bit values with a BF16 scale and bias per 64 values. The [adapter](bench/adapters.py) sets and restores the Metal wired limit and clears unused allocator memory after prefill.
+1. **Split KV cache · implemented.** Inkling 2 Mini reuses weights across layer visits. Each visit needs independent state. The [cache](inkling_kv/cache.py) preallocates full-history slabs for 8 global visits and keeps 40 sliding visits in fixed 1,024-row BF16 rings. Global KV supports BF16 and affine 4-bit or 8-bit values with a BF16 scale and bias per group. The [adapter](bench/adapters.py) sets and restores the Metal wired limit and clears unused allocator memory after prefill.
 2. **SSD snapshots · implemented.** The generic [slab reader](inkling_kv/slab_io.py) uses `F_NOCACHE` and parallel `os.preadv` into page-aligned anonymous memory. By default, per-tensor and whole-payload SHA-256 checks overlap reads. The [Inkling snapshot layer](inkling_kv/ssd_cache.py) restores the physical rings, global allocations, convolution state, logical positions and pending token. Saves sync a temporary file before atomically replacing the destination. See the [v1 format](inkling_kv/SSD_FORMAT.md).
-3. **Fused Metal attention · experimental.** The [Metal kernels](inkling_kv/fused_attention.py) compute relative bias and the query-dependent sink while streaming BF16 or packed 8-bit global KV. On M5, [prefill](inkling_kv/prefill.py) also fuses sliding attention and [expert reduction](inkling_kv/experts.py). Add `--attention fused` to an `inkling-kv` run. Reference stays the default because fused passed 9/10 greedy goldens.
+3. **Fused Metal attention · experimental.** The [Metal kernels](inkling_kv/fused_attention.py) compute relative bias and the query-dependent sink while streaming BF16 or packed 4-bit and 8-bit global KV. On M5, [prefill](inkling_kv/prefill.py) also fuses sliding attention and [expert reduction](inkling_kv/experts.py). Add `--attention fused` to an `inkling-kv` run. Reference stays the default because fused passed 9/10 greedy goldens.
 4. **Sampled global prefill · approximate.** Select `--engine inkling-kv --attention sampled` on M5 to bound work over distant keys. This changes long-prompt outputs. It keeps the bias window, trailing prompt chunks and decode dense, but stored KV can differ from full attention. [Sampled snapshots](inkling_kv/SSD_FORMAT.md) require a matching policy and chunk size.
 5. **Two-pass prefill · research only.** On M5, `--attention folded` skips one loop pass on sampled body chunks. [It lost three of four pairs at 256K](results/phase3b_folded.json). Keep the default for reference output.
 6. **Shared document prefix.** [Reuse complete chunks](#ask-several-questions-about-one-document) across serial questions. With 8-bit full-history fused attention at 128K, the first question took 159.58 seconds. A follow-up took 1.74 seconds versus 161.99 seconds independently, with matching cache payloads and 256 tokens.
@@ -107,6 +107,46 @@ with GpuLock():
 
 Keep the expected prompt hash separately from the snapshot. Verification is enabled by default. Checksums detect corruption, but they do not authenticate the file. Treat snapshots as sensitive session data and load only files you trust.
 
+## Ask questions about a long document
+
+From the project root, pass a UTF-8 text file. Choose a new snapshot
+path on a volume with at least 11 GiB free for a million-token session.
+
+```sh
+uv run python -m bench.document document.txt \
+  --snapshot kv_cache/document.kv --direct --max-tokens 256
+```
+
+The first run processes the document and saves it. Type questions at
+the prompt or pass one or more `--question` arguments. Each question
+starts from the same document, with no previous answers in context.
+A blank line exits. Repeat the command to verify and reload the file.
+Keep the document and snapshot together. The loader checks the token
+hash, model, KV format and sampling policy. Use a new snapshot path
+when the document or settings change. Only open trusted snapshots.
+
+The command defaults to sampled attention and 4-bit global KV with
+32-value groups. Both can affect answers. `--direct` supplies the
+assistant text header so generation can start with a visible answer.
+Omit it for normal model formatting. Budget the question, chat template
+and output inside the 1,048,576-position window. The command rejects
+overflow. It never truncates your document. The first run reserves
+4,096 positions plus the output budget in the saved allocation, within
+which follow-ups also need at least 1,024 spare rows. The model's
+position limit still applies even when capacity is larger.
+
+For the adapter API, `InklingKVAdapter.document(ids, snapshot=path)`
+builds or loads the checkpoint. Inside that context pass the full
+document-plus-question IDs to `generate`. The document ends at its
+own prefill boundary and includes its own dense tail. Its output can
+differ from processing the combined prompt in one call. Use
+`shared_prefix` below for comparison with a fresh, unsplit prompt.
+
+Reproduce the [full-window audit](results/phase3b_million.json) with
+`uv run python -m bench.document_probe --context 1048576 --out results/raw/million.json`.
+This synthetic test writes a temporary snapshot and a separate byte
+audit copy. Allow 22 GiB free for the two files.
+
 ## Ask several questions about one document
 
 Use a loaded `InklingKVAdapter` under the same GPU lock as above. Supply
@@ -150,7 +190,7 @@ payload. Their I/O is outside prefill timing.
 
 Replace `BASE` with the starting commit and commit the candidate before comparing. The comparison runs exported revisions in the current Python environment. It does not run a 128K model prefill.
 
-Token identity compares a restored session with its own warm reference. BF16 and 8-bit generation can differ. Recall checks name–code pairs anywhere before EOS, including reasoning, so it does not establish final-answer quality.
+Token identity compares a restored session with its own warm reference. BF16, 8-bit and 4-bit generation can differ. Recall checks name–code pairs anywhere before EOS, including reasoning, so it does not establish final-answer quality.
 
 For additional options run `uv run python -m bench.run --help`. The optional oMLX baseline requires a separate installation. Put `omlx` on `PATH` or set `OMLX_BIN` to its executable.
 
@@ -168,6 +208,6 @@ For additional options run `uv run python -m bench.run --help`. The optional oML
 
 **Full global attention still takes quadratic prefill time.** Fused, sampled and folded modes use 1,024-token auto chunks. For 8-bit KV the full-history projection is 65.45 minutes at 1M. Sampled mode caps the zero-bias prefix at 96K keys per query head. Beyond 272K prefix keys some positions can be omitted by every head sharing the same KV. The measured 512K run peaked at 27.36 GiB Metal. The sampled 1M projection is 23.81 minutes at 35.86 GiB, close to the recommended working set of 37.44 GiB.
 
-**Raw read estimates cover global KV only.** At [17 KiB per token](SPEC.md), one million tokens need 17.4 GB of 8-bit global KV including scales and biases. At the roughly 10–11.4 GB/s seen in the 128K raw read sweep, the data transfer alone would take about 1.5–2 seconds. This extrapolation excludes verification, other session state and decode. Neither a 1M prefill nor a 1M restore has been demonstrated.
+**Raw read estimates cover global KV only.** At [17 KiB per token](SPEC.md), one million tokens need 17.4 GB of 8-bit global KV including scales and biases. At the roughly 10–11.4 GB/s seen in the 128K raw read sweep, the data transfer alone would take about 1.5–2 seconds. This extrapolation excludes verification, other session state and decode. The measured 1M result above uses 4-bit KV with 32-value groups.
 
-**Reuse and quality remain open.** Snapshots currently resume an exact prompt. Reusing a shared prefix across different prompts will require matching and restoring partial state. Downstream task accuracy and perplexity comparisons are still needed to quantify the cost of 8-bit KV. The generic reader is a starting point for other MLX models and oMLX integration. Each model still needs its own state mapping and continuation tests.
+**Quality remains open.** The document command supports independent questions on the same saved prefix. The benchmark establishes recall on individual synthetic prompts. It does not measure broader comprehension, general instruction following or perplexity. The 256K and 512K direct responses returned the correct pairs but missed the requested alphabetical ordering.

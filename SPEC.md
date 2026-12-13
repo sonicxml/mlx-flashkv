@@ -1,17 +1,18 @@
 # Design goals
 
-The project explores whether Inkling 2 Mini can resume a million-token session from SSD on Apple silicon. [Published measurements](STATUS.md) include an experimental 256K run with swap activity. The million-token budget below is an estimate.
+The [full-window benchmark](results/phase3b_million.json) demonstrates a 1,048,576-position session on a 48 GB M5 Pro. It uses 4-bit KV with sampled global prefill, independent questions and verified cold SSD restart. See [the run notes](STATUS.md) for retrieval and output limitations.
 
 ## Memory model
 
 The model has 24 physical layers and 48 visits. Each visit retains independent attention and short-convolution state. Forty visits use 1,024-row sliding windows. Eight retain the entire sequence.
 
-For a single token, the eight global visits store `8 × 8 KV heads × 128 dimensions × 2` scalars. BF16 uses 32 KiB per token. With 8-bit values, every 64 scalars also need a BF16 scale and bias, for a total of 17 KiB per token.
+For a single token, the eight global visits store `8 × 8 KV heads × 128 dimensions × 2` scalars. BF16 uses 32 KiB per token. With 8-bit values, every 64 scalars also need a BF16 scale and bias, for a total of 17 KiB per token. Four-bit KV with one BF16 scale and bias per 32 scalars costs 10 KiB per token.
 
 | Persistent allocation | Estimated size at 1,000,000 tokens |
 | --- | ---: |
 | Pinned model weights | 17.3 GB |
 | 8-bit global KV | 17.4 GB |
+| 4-bit global KV, group size 32 | 10.24 GB |
 | BF16 sliding rings | 0.17 GB |
 
 These estimates exclude transient activations, attention masks, convolution state, allocator overhead and the operating system. Dense relative-position masks remain a scaling limit for reference attention. Experimental fused global attention streams the bias and sink.

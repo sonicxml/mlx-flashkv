@@ -870,3 +870,150 @@ The fast suite passed 82 tests. Integration passed, including 10/10
 reference goldens and both snapshot formats. The default-path comparison
 against `1864216` passed with 2 valid pairs. The comparison's synthetic
 128K reads are separate from the real model runs above.
+
+## Full 1,048,576-position document session on M5 Pro
+
+[Recorded runs](results/phase3b_million.json) at `a9266f2` include one
+synthetic document at each window size. The largest run used **1,048,268
+document tokens, 52 question tokens and 256 generated tokens**. The input
+includes chat framing. Generation stayed inside Mini's declared context
+limit. Each document contained four name–code pairs near 20%, 40%, 60%
+and 80% depth. The probe trimmed only introductory filler and checked that
+every fact survived. The user command rejects overflow.
+
+### Memory and attention
+
+An initial 8-bit capacity check allocated 1,049,600 rows but processed
+only 4,096 real tokens, then advanced offsets to stress long reads. It
+peaked at 35.77 GiB Metal and recorded 3.29 GiB of system swapouts.
+`9ff800d` added direct Metal reads of 4-bit affine KV in the M5, fallback
+and decode paths. Low nibbles come first. Two lanes read separate halves
+of each packed word. The 32-value groups used here cost 10 KiB per token
+across eight global visits, down from 17 KiB at 8 bits with 64-value
+groups. Sliding rings remain BF16. A later 4-bit capacity check peaked at
+28.93 GiB with no new swapouts. These were sequential pressure checks,
+with different OS memory conditions. The long runs below measured real
+context rather than advanced offsets.
+
+Full depth throughout. Document prefill uses Step 4 sampling with a
+96K distant-prefix cap per head. It keeps the full global KV history.
+All chunks overlapping the last 1,024 document tokens, the two short
+questions and decode use full attention. Quantization and sampling can
+change answers. The short questions are separate prefill calls. The
+checkpoint captures the final partial chunk as well as the dense tail.
+Bit identity is checked within this protocol. There is no 1M BF16 or
+dense-attention equivalence claim.
+
+### First read and follow-ups
+
+Model loaded and warmed. One run per size, seed 1234. Document prefill
+excludes preparation, save, and question processing. Cold first token
+includes checkpoint creation, snapshot write and the standard question.
+Question times include ID validation, hashing, rewind and cache cleanup.
+The direct follow-up requests the pairs in name order and includes the
+assistant text header in its 21 suffix tokens. Speed during decode excludes
+token zero. RSS is sampled after document build and save.
+
+| Window | Doc prefill s | Doc tok/s | Save s | Cold first token s | Standard question s | Direct follow-up s | Direct decode tok/s | Peak Metal GiB | RSS GiB | Swapouts |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 256K | 309.94 | 844.8 | 2.04 | 313.01 | 1.007 | 0.645 | 17.27 | 20.92 | 19.69 | 0 |
+| 512K | 688.81 | 760.7 | 3.90 | 694.27 | 1.514 | 1.097 | 11.62 | 23.42 | 22.26 | 0 |
+| 1M | 1447.06 | 724.4 | 7.62 | 1457.13 | 2.363 | 2.006 | 6.78 | 28.42 | 26.40 | 0 |
+
+The standard prompt found all four pairs in reasoning but never emitted
+a visible final answer within the 256-token budget at any of these sizes.
+The direct follow-up returned all four visibly with no extra codes.
+It reached EOS at zero-based indices 30, 33 and 31 respectively. Only
+the 1M response was alphabetical. The benchmark continues to 256 tokens
+for comparability and grades only the pre-EOS text. The interactive
+command stops at EOS. Two different questions about a small text file
+gave the expected answers in both a new and reopened CLI session.
+There is no independent speed ratio for a changed question at 1M.
+The prompts differ and a second full ingest of the same document was
+unnecessary for measuring direct latency.
+
+### Cold SSD restart
+
+Each replay begins with the loaded model and an empty adapter cache.
+Reads use F_NOCACHE. Verified mode checks both SHA-256 levels. Time
+through first token includes rebuilding the in-memory checkpoint and
+appending the original question. An independent reload and re-save
+checks the physical tensor payload after each timed trial.
+
+| Window | File GiB | Verified load s | Verified first token s | Unverified load s | Unverified first token s |
+|---|---|---|---|---|---|
+| 256K | 2.698 | 1.043 | 1.923 | 0.290 | 1.342 |
+| 512K | 5.198 | 1.887 | 3.288 | 0.670 | 2.215 |
+| 1M | 10.198 | 3.508 | 6.074 | 0.886 | 3.478 |
+
+The repeat after changing questions and both SSD reloads reproduced
+256/256 standard-prompt tokens at every size. Both reload modes matched
+each original payload byte-for-byte by SHA-256. The full case includes
+the byte audits and recorded zero swapouts. Pre-existing system swap
+usage and some swap-ins remained. All temporary snapshots were removed.
+The document command always verifies the file. The unverified figures
+are diagnostic only.
+
+### Adaptive depth experiment
+
+[Separate depth probe](results/phase3b_adaptive_depth.json), `fd85197`.
+The probe tracks the mean cosine distance of the 1% most changed tokens
+between the first and second passes. After four calibration chunks it
+skips the third pass when drift is below the two-thirds quantile of the
+previous 64 chunks. It copies only the new global rows from pass two,
+takes its rings, convolution states and residual blocks, and preserves
+earlier pass-three global rows. The final tail and decode retain full
+depth. The experiment has no snapshot path and is excluded from the
+document command and all reported million-token timings.
+
+These comparisons use the ordinary single-prompt harness, sampled
+attention, 4-bit global KV with 32-value groups, 256 fixed tokens and one
+run per shape. The document workflow above has a different prompt split.
+Each control and candidate got 4/4 in pre-EOS text, zero visible pairs in
+the generation budget and zero swapouts. ID counts compare matching
+positions to the full-depth control. No speedup is claimed at 1M.
+
+| Target | Skipped / eligible chunks | Full depth s | Adaptive s | Time saved | Matching IDs |
+|---|---|---|---|---|---|
+| 32K | 18/30 | 30.97 | 27.28 | 11.9% | 34/256 |
+| 128K | 67/126 | 137.78 | 120.34 | 12.7% | 45/256 |
+| 256K | 154/254 | 306.78 | 255.83 | 16.6% | 46/256 |
+
+### Checks and limits
+
+Ruff, ty and 86 tests passed. The 4-bit kernel paths were compared
+to independently dequantized attention with causal edges, padding,
+bias, sinks, GQA and 32/64/128-channel groups. Measured 1,024-query
+attention scratch remained 69,615,892 bytes at both 4,096 and 32,768
+history lengths. These measurements exclude persistent KV. The
+4K 4-bit ordinary snapshot passed both reload modes and the forced
+EOS rollback audit. The default verification suite covers BF16 and
+8-bit KV separately. No golden files were regenerated.
+
+Short-prompt token identity against the independent BF16 baseline
+was 9/10 for fused BF16 and **4/10** for sampled 4-bit KV. None of the
+short prompts reach the sampling threshold. The latter comparison
+includes both KV quantization and fused arithmetic. It measures greedy
+sequence identity, not correctness of final answers. No general quality
+claim follows from a passing retrieval test.
+
+First disagreement after teacher-forcing the same prefix. Indices are
+zero based. Margins are the differences between the two highest logits
+within each model run.
+
+| Candidate | Prompt | Index | Reference margin | Candidate margin |
+|---|---|---|---|---|
+| Fused BF16 | code-sql | 37 | 0.01700 | 0.08328 |
+| Sampled 4-bit | code-bug | 28 | 0.09248 | 0.06575 |
+| Sampled 4-bit | code-sql | 41 | 0.40342 | 0.30010 |
+| Sampled 4-bit | math-word | 34 | 0.17210 | 0.44809 |
+| Sampled 4-bit | reason-logic | 60 | 0.39847 | 0.04206 |
+| Sampled 4-bit | recall-list | 32 | 0.14087 | 0.01087 |
+| Sampled 4-bit | recall-copy | 10 | 0.09612 | 0.38647 |
+
+Default-path integration passed with 10/10 reference goldens. The
+comparison of `8a76b82` and `fd85197` passed with three valid pairs
+and no remaining noise flags. Fixed-length and EOS-aware throughput
+changed by +0.18% and +0.17% in BF16 and +0.22% and −0.27% in 8-bit.
+Those are regression checks on existing modes, separate from the long
+4-bit measurements.

@@ -17,6 +17,8 @@ Git LFS stores the JSON files. Run `git lfs pull` if a file contains a pointer i
 | [Adaptive sampling](phase3b_sampled_coverage.json) | Opt-in prefill through 512K, 128K independent seed, drift from full attention, reloads and 1M estimate |
 | [Two-pass prefill](phase3b_folded.json) | Experimental reduction in loop visits, output drift and failed 256K recall |
 | [Shared prefix](phase3b_prefix_reuse.json) | Fresh versus reused questions, full payload and greedy token checks through 128K |
+| [Full-window document](phase3b_million.json) | 4-bit KV, capacity checks, first reads, independent questions, visible recall and cold restarts through 1M |
+| [Adaptive loop depth](phase3b_adaptive_depth.json) | Separate recurrence experiment with matched ordinary prompts through 256K |
 | [Cleanup smoke test](review_smoke.json) | 4K continuation and synthetic read layouts |
 | [First comparison](verification_ab.json) | Inconclusive due to variation in fixed-length BF16 decode |
 | [Repeat comparison](verification_final.json) | Three valid pairs with both stopping policies and synthetic 128K reads |

@@ -16,6 +16,14 @@ and all nonempty conv slots, including conv state on global visits. Per-visit
 metadata records class, capacity/window, logical offset, end and written positions,
 and empty conv slots. Rings resume in their original physical layout.
 
+Quantized global arrays use MLX affine packing. Each uint32 contains eight
+4-bit or four 8-bit values in low-to-high order. The scale and bias arrays
+store one entry per group of 32, 64 or 128 channels. The header identifies
+the bit depth and group size. Restore validates the inferred channel count
+against the metadata shapes before reading tensor payloads. Document
+snapshots store the state before any question, including the final partial
+chunk, and use the document token hash as the prompt identity.
+
 Experimental sampled prefill uses the same layout with a distinct
 eight-byte magic, `INKKVS01`. The JSON also contains `sampled_policy`
 with the algorithm revision and effective chunk size. For example, the

@@ -14,7 +14,10 @@
 - [x] Compare tile, strided and adaptive sampling against full attention. Keep approximation opt-in.
 - [x] Run sampled 512K 8-bit generation. Verify 4/4 recall, zero swapouts and bounded scratch.
 - [ ] Evaluate sampled prefill on broader long-document tasks beyond synthetic recall.
-- [ ] Check working-set headroom and quality beyond the sampling cap before a full 1M run.
+- [x] Check working-set headroom and run a full 1M session with 4-bit KV, including byte checks on both SSD paths.
+- [x] Measure document preparation, follow-up and cold restart separately through 1M. Grade direct visible output separately.
+- [x] Measure adaptive pass skipping independently through 256K. Keep it out of persistent sessions.
+- [ ] Evaluate multi-document and natural text questions across seeds, including ordering and no-answer cases.
 - [x] Test one and two passes on document body chunks. Record the 256K two-pass failure and retain the reference default.
 - [x] Verify serial prefix reuse against independent prefill, including exact cache payloads and 256 tokens through 128K.
 - [ ] Test diverse questions, long variable suffixes and multi-document workloads before generalizing the reuse results.
