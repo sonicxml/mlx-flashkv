@@ -279,26 +279,25 @@ class MlxAdapter(EngineAdapter):
 
         self._last = self._first_token = None
         self.cache = self._make_cache()
-        toks = mx.array(list(tokens), dtype=mx.int32)[None]
-        n = toks.shape[1]
-        offset = 0
+        shared = self._shared
+        reused = shared.offset if shared is not None and shared.saved is not None else 0
+        toks = mx.array(list(tokens[reused:]), dtype=mx.int32)[None]
+        n = len(tokens)
+        offset = reused
         chunks = []
         mx.synchronize()
         t0 = time.perf_counter()
-        shared = self._shared
-        if shared is not None and shared.saved is not None:
+        if reused:
             shared.restore(self.cache)
-            offset = shared.offset
             remaining = n - offset
             if self.attention == "folded" and remaining - self._chunk_for(offset, remaining) < 1024:
                 from inkling_kv.fold import expand
 
                 expand(self.cache)
-        reused = offset
         logits = None
         while offset < n:
             c = self._chunk_for(offset, n - offset)
-            ids = toks[:, offset : offset + c]
+            ids = toks[:, offset - reused : offset - reused + c]
             active = self.cache
             if self.attention == "folded" and n - offset - c >= 1024:
                 from inkling_kv.fold import expand, two_pass
@@ -495,6 +494,63 @@ class InklingKVAdapter(MlxAdapter):
             self._shared = None
             self._capacity = previous
 
+    @contextlib.contextmanager
+    def document(
+        self, tokens: Sequence[int], *, snapshot=None, reserve=4096, progress=False, verify=True
+    ):
+        """Build or verify a document-only checkpoint and answer independent questions.
+
+        Pass full document-plus-question token sequences to generate(). Unlike
+        shared_prefix(), this defines a separate prefill boundary. Snapshot
+        files contain the document only. No previous question is restored.
+        """
+        from bench.io_utils import sha256_tokens
+        from inkling_kv.prefix import Prefix
+
+        if self._shared is not None or self.attention not in ("sampled", "fused"):
+            raise ValueError("document requires fused or sampled attention and no active session")
+        if not tokens or type(reserve) is not int or reserve <= 1024:
+            raise ValueError("need document tokens and reserve > 1024")
+        if len(tokens) >= self.lm.config.max_position_embeddings:
+            raise ValueError("document leaves no context for a question")
+        path = Path(snapshot) if snapshot is not None else None
+        previous = getattr(self, "_capacity", 0)
+        self.reset()
+        try:
+            started = time.perf_counter()
+            stats: dict[str, Any] = {}
+            if path is not None and path.exists():
+                stats["load"] = self.load_kv(
+                    path, prompt_sha256=sha256_tokens(tokens), verify=verify
+                )
+                capacity = min(
+                    entry.caches[0].capacity
+                    for entry in self.cache
+                    if hasattr(entry.caches[0], "capacity")
+                )
+            else:
+                capacity = self._capacity = len(tokens) + reserve
+                stats["prefill"] = self.prefill(tokens, progress=progress)
+                if path is not None:
+                    stats["save"] = self.save_kv(path)
+            chunk = 1024 if self.prefill_chunk == "auto" else int(self.prefill_chunk)
+            shared = Prefix(
+                tokens,
+                chunk,
+                capacity - len(tokens),
+                self.attention,
+                (self.kv_bits, self.kv_group_size),
+                document=True,
+            )
+            shared.capture(self.cache)
+            self._shared = shared
+            stats["ready_s"] = time.perf_counter() - started
+            yield stats
+        finally:
+            self._shared = None
+            self._capacity = previous
+            self.reset()
+
     def set_attention(self, mode):
         from inkling_kv.experts import PrefillMoE
         from inkling_kv.fused_attention import FusedAttention, supports_mpp
@@ -531,6 +587,12 @@ class InklingKVAdapter(MlxAdapter):
         self.attention = mode
 
     def generate(self, tokens, max_tokens, stop_at_eos=True, user_text=None, progress=False):
+        if (
+            self._shared is not None
+            and self._shared.document
+            and len(tokens) + max_tokens > self.lm.config.max_position_embeddings
+        ):
+            raise ValueError("question and answer exceed model context")
         capacity = len(tokens) + max_tokens + 1
         if self._shared is not None and capacity > self._shared.capacity:
             raise ValueError("shared prefix capacity exceeded")
@@ -541,6 +603,8 @@ class InklingKVAdapter(MlxAdapter):
 
     def prefill(self, tokens, progress=False):
         if self._shared is not None:
+            if self._shared.document and len(tokens) >= self.lm.config.max_position_embeddings:
+                raise ValueError("question exceeds model context")
             self._shared.validate(
                 tokens, self.prefill_chunk, self.attention, (self.kv_bits, self.kv_group_size)
             )

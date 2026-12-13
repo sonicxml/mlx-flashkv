@@ -8,7 +8,7 @@ from inkling_kv import GlobalKVCache
 
 
 class TinyModel:
-    config = SimpleNamespace(sliding_window_size=7)
+    config = SimpleNamespace(sliding_window_size=7, max_position_embeddings=4096)
 
     def __init__(self):
         self.model = SimpleNamespace(
@@ -118,3 +118,35 @@ class SharedTests(unittest.TestCase):
             self.assertEqual(a.prefill(ids)["reused_tokens"], 0)
             a.reset()
             self.assertEqual(a.prefill(ids)["reused_tokens"], 0)
+
+    def test_document_boundary_and_history(self):
+        from bench.document import final_answer
+
+        self.assertEqual(final_answer("<|content_thinking|>nothing"), "")
+        self.assertEqual(
+            final_answer("<|content_thinking|>x<|content_text|>abc<|end_message|>"), "abc"
+        )
+        for mode in ("fused", "sampled"):
+            a = engine(mode, 4, 4)
+            doc = [1] * 11
+            # Compare to direct continuation at a nonaligned position.
+            a._capacity = len(doc) + 2048
+            a.prefill(doc)
+            a._step_logits(mx.array([[2, 3]]))
+            expected = list(physical(a))
+            a.reset()
+            with a.document(doc, reserve=2048):
+                a.prefill(doc + [4] * 13)
+                p = a.prefill([*doc, 2, 3])
+                self.assertEqual(p["reused_tokens"], len(doc))
+                self.assertEqual(p["chunk_sizes"], [2])
+                for actual, want in zip(physical(a), expected, strict=True):
+                    self.assertTrue(mx.array_equal(actual, want).item())
+                with self.assertRaisesRegex(ValueError, "context"):
+                    a.generate([*doc, 2], 4096)
+                with self.assertRaisesRegex(ValueError, "prefix"):
+                    a.prefill([*doc[:-1], 3, 2])
+                a.reset()
+                with self.assertRaisesRegex(ValueError, "reset"):
+                    a.prefill([*doc, 5])
+            self.assertIsNone(a.cache)
