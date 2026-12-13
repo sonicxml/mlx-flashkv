@@ -35,6 +35,17 @@ snapshots cannot be interchanged. A policy or chunk-size mismatch also
 fails when payload verification is disabled. Older readers reject the
 sampled magic. The restore reproduces the saved approximate states.
 
+Selective documents use `selective-v1-chunk-1024` in `sampled_policy`.
+They persist all 48 visits. Rows for skipped passes are seeded from the
+first pass for that chunk. The document ends with full-depth computation.
+The novelty detector is local to ingestion and is never resumed on reload.
+
+Fitted 4-bit snapshots require groups of 32 and `kv_fit` equal to
+`affine-ls3-v1`. Their magic is `INKKVF01` for ordinary attention or
+`INKKVQ01` for a sampled policy, including selective. The packed codes,
+scales and biases have the same dimensions as the original 4-bit layout.
+A different magic prevents older readers from mixing quantizers on append.
+
 Save writes a uniquely named sibling `.tmp` file with mandatory macOS F_NOCACHE, full-fsyncs,
 then atomically replaces the destination. Read also requires F_NOCACHE and
 never silently falls back to cached reads. Unsupported platforms raise the

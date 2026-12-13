@@ -1,6 +1,8 @@
 # mlx-flashkv
 
-**Ask questions about a million-token document on a 48 GB Mac.** On M5 Pro, [the full-window test](results/phase3b_million.json) processed a 1,048,268-token document in 24m 7s. Adding the question and generation used all 1,048,576 positions. The 10.20 GiB SSD snapshot reopened with verification in 3.51s. A direct follow-up on the loaded document reached its first token in 2.01s and returned four correct name–code pairs. Peak Metal was 28.42 GiB, with zero system swapouts.
+**Ask questions about a million-token document on a 48 GB Mac.** The experimental [selective prefill test](results/phase3b_selective.json) took **7m 51s** on a highly repetitive synthetic document. It reached the first ordinary response token in **8m 1s** including snapshot creation, with the model loaded and the input tokenized. A separate direct question returned all four pairs but missed the requested order. Ordinary prompting recovered only two pairs in reasoning. On a fresh seed, prefill took 8m 1s and the direct response included only two of four pairs. Selective prefill saved no work on a 21K-token project document.
+
+With the default document settings on M5 Pro, [the full-window test](results/phase3b_million.json) processed a 1,048,268-token document in 24m 7s. Adding the question and generation used all 1,048,576 positions. The 10.20 GiB SSD snapshot reopened with verification in 3.51s. A direct follow-up on the loaded document reached its first token in 2.01s and returned four correct name–code pairs. Peak Metal was 28.42 GiB, with zero system swapouts.
 
 This is one synthetic test using sampled attention and 4-bit KV. The ordinary question found all four pairs in reasoning but ran out of its 256-token budget before a visible answer. Use [direct output](#ask-questions-about-a-long-document) for the short-answer workflow. All 256 tokens of the ordinary response matched on both verified and unverified SSD replay. See [limitations](#limitations-and-roadmap) before relying on approximate inference.
 
@@ -135,6 +137,26 @@ overflow. It never truncates your document. The first run reserves
 which follow-ups also need at least 1,024 spare rows. The model's
 position limit still applies even when capacity is larger.
 
+For highly repetitive inputs, try the experimental mode with a separate snapshot.
+
+```sh
+uv run python -m bench.document document.txt --attention selective \
+  --snapshot kv_cache/selective.kv --direct --max-tokens 256
+```
+
+It runs one of three recurrent passes on familiar chunks and uses a smaller
+sample of distant keys. Every position remains in the cache. New token pairs
+and longer runs of new text trigger the usual three passes. The last 1,024
+document positions and short questions use full history. This approximation
+requires M5 and 4-bit KV in groups of 32. Use the document API for reuse.
+The generic shared-prefix API cannot resume the novelty detector.
+
+The independent `--kv-fit` option refines 4-bit scales and codes in the same
+storage budget. It reduced average divergence from BF16 on short
+inputs. With selective prefill it lost two visible pairs at 128K and all
+four at 1M. Avoid it for long-document retrieval. Both options can
+change answers. Leave them off for the original sampled document policy.
+
 For the adapter API, `InklingKVAdapter.document(ids, snapshot=path)`
 builds or loads the checkpoint. Inside that context pass the full
 document-plus-question IDs to `generate`. The document ends at its
@@ -144,6 +166,8 @@ differ from processing the combined prompt in one call. Use
 
 Reproduce the [full-window audit](results/phase3b_million.json) with
 `uv run python -m bench.document_probe --context 1048576 --out results/raw/million.json`.
+Add `--attention selective` and optionally `--kv-fit` with separate output files
+to reproduce the [faster runs](results/phase3b_selective.json).
 This synthetic test writes a temporary snapshot and a separate byte
 audit copy. Allow 22 GiB free for the two files.
 

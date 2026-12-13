@@ -21,3 +21,7 @@
 - [x] Test one and two passes on document body chunks. Record the 256K two-pass failure and retain the reference default.
 - [x] Verify serial prefix reuse against independent prefill, including exact cache payloads and 256 tokens through 128K.
 - [ ] Test diverse questions, long variable suffixes and multi-document workloads before generalizing the reuse results.
+- [x] Time selective ingestion at 1M and measure the cost of the fallback on project text.
+- [x] Fit 4-bit KV at fixed storage and compare logit drift, visible recall and both SSD paths.
+- [ ] Reduce time on diverse documents where every chunk introduces new token pairs.
+- [ ] Check recall on facts expressed with familiar vocabulary and test ordering across more seeds before promoting selective mode.

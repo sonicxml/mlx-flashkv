@@ -1017,3 +1017,104 @@ and no remaining noise flags. Fixed-length and EOS-aware throughput
 changed by +0.18% and +0.17% in BF16 and +0.22% and −0.27% in 8-bit.
 Those are regression checks on existing modes, separate from the long
 4-bit measurements.
+
+## Selective prefill and fitted 4-bit KV
+
+[Measurements and rejected variants](results/phase3b_selective.json) on the M5 Pro.
+The starting revision was `1903cae`. Cache fitting landed in `f0d395a`,
+selective processing in `ddd8c33` and the distribution probe in `e0837eb`.
+No default changed. The pinned model was loaded and warmed before timing.
+The 1M input contains 1,048,268 document tokens. Question A adds 52 tokens
+and 256 generated tokens fill the window. Question B independently appends
+21 tokens including a direct text header.
+
+### Where the speedup comes from
+
+The benchmark assembles prose from a small set of subjects, verbs, objects
+and endings. Almost all later token sequences have appeared before. Each
+1,024-token body chunk with a new token pair, over 10% new four-grams or a
+streak of eight new four-grams keeps all 48 visits. Other chunks use 24
+visits with a 12,288-key distant prefix budget per head. The omitted
+passes inherit only the new global rows plus bounded local state from
+the first pass. Earlier global history stays intact. The detector clears
+its sets at a chunk boundary after 65,536 distinct grams. The last 1,024
+positions or more, short questions and decode all use full depth and dense
+history. The algorithm uses no question, fact locations or answer labels.
+
+This shortened 1,002/1,024 chunks on seed 1234. Prefill improved 3.07×
+over [sampled prefill](results/phase3b_million.json) on the same token hash.
+Snapshot creation and question A brought time to first token to 481.15 s
+after tokenization, down from 1,457.13 s. Verified cold resume to first
+token took 6.14 s, versus 6.07 s previously. Project text gave a different
+result. On the 21,394-token STATUS.md from `1903cae`, no chunk qualified.
+Sampled and selective took 20.93 and 21.11 s with identical payload SHA
+and 64 output tokens. Both answered the hardware question correctly.
+A sub-ten-minute result on general text remains open.
+
+### Recall and latency
+
+Each row is one session. Prefill includes online detection and excludes
+snapshot creation. B latency includes validating the loaded document and
+obtaining the first output token. A counts pairs in any text before EOS.
+B counts only pairs in the visible answer. Decode rates use 255 steps
+after token zero.
+
+| Window / seed | Mode | Prefill s | tok/s | A pairs | B pairs | B first s | B tok/s | Peak Metal GiB | Build RSS high GiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128K / 2026 | Selective | 71.31 | 1834 | 4 | 4 | 0.42 | 22.33 | 19.67 | 18.16 |
+| 128K / 2026 | Selective + fit | 74.62 | 1753 | 4 | 2 | 0.42 | 22.08 | 19.67 | 17.96 |
+| 1M / 1234 | Sampled baseline | 1447.06 | 724 | 4 | 4 | 2.01 | 6.78 | 28.42 | 26.40 |
+| 1M / 1234 | Selective | 470.96 | 2226 | 2 | 4 | 2.00 | 6.80 | 28.42 | 25.08 |
+| 1M / 1234 | Selective + fit | 475.43 | 2205 | 3 | 0 | 2.01 | 6.80 | 28.42 | 25.29 |
+| 1M / 314159 | Selective | 480.55 | 2181 | 0 | 2 | 2.00 | 6.82 | 28.42 | 26.43 |
+
+For seeds 1234 and 2026, A produced no visible pairs within the budget.
+B retrieved the four correct pairs with plain selective KV but missed
+the requested name order. Fit omitted two names at 128K and attached
+codes to unrelated names at 1M. The last 1M run used a fresh seed after all changes
+and regression checks. Its direct response included two correct pairs
+in a discussion of the request and ran out of tokens. A found none.
+There is no paired sampled baseline on this seed. Both 1M plain runs
+shortened the same number of chunks, with different retrieval outcomes.
+
+All new document sessions repeated A exactly after B and after both
+cold reload modes. Each reload reproduced the serialized payload hash
+and all 256 tokens. The 1M file used 10.20 GiB with either quantizer.
+There were zero new system swapouts. Existing swap usage was nonzero.
+These checks establish replay fidelity within the same mode.
+No comparison to full-history BF16 generation at 1M was performed.
+
+### 4-bit refinement
+
+The optional Metal fitter alternates least squares and nearest codes
+three times for each new 32-channel group, retaining improvements under
+the stored BF16 scales and biases. Storage is unchanged. On ten golden
+histories the mean KL divergence from fused BF16 fell from 0.003980 to
+0.003245 nats per position with 630/640 top-1 matches in both modes.
+Across twenty non-overlapping 1,024-token project-text histories, mean
+KL fell from 0.010030 to 0.009720 and matches rose from 1,209 to 1,211
+of 1,280. Only nine of twenty blocks had lower KL. Reproduce with
+`uv run python -m bench.fit_probe --text FILE --out results/raw/fit.json`
+using the original STATUS.md from `1903cae`. Each comparison scores
+64 predictions after a common token history.
+
+Greedy exact matches against independent BF16 increased from 4/10 to
+5/10 for both sampled and selective 4-bit. These short prompts never
+take the reduced path. Fitting recovered reason-logic. The other first
+differences with fitting were as follows.
+
+| Prompt | Index | Reference margin | Fit margin |
+|---|---:|---:|---:|
+| code-bug | 28 | 0.09248 | 0.09049 |
+| code-sql | 41 | 0.40342 | 0.09822 |
+| math-word | 12 | 0.17940 | 0.00649 |
+| recall-list | 32 | 0.14087 | 0.02537 |
+| recall-copy | 10 | 0.09612 | 0.02346 |
+
+Keep fitting experimental. The gains on short histories failed to
+predict long-document retrieval. Fitted 4K SSD replay passed with
+4/4 recall and both load modes. Default integration passed 10/10 BF16
+goldens and both 4K replay formats. The default regression comparison
+between `1903cae` and `e0837eb` passed with two valid pairs and no
+noisy metrics. Fixed and EOS-aware throughput changed by −0.10% and
+−0.23% in BF16 and +0.20% and +0.07% in 8-bit.
