@@ -10,13 +10,16 @@ from functools import cache
 import mlx.core as mx
 
 
-def _sample_groups(cut: int) -> int:
+def _sample_groups(cut: int, *, compact=False) -> int:
     """Count 32-key samples in the middle, excluding both dense edges.
 
     Through 272K prefix keys, every interval contains at most three
     keys. Three sibling query heads then cover all of them collectively.
     Cap at 96K prefix reads per head to bound work at longer contexts.
     """
+    if compact:
+        # Allow gaps between sibling heads on low-novelty chunks only.
+        return 128 if cut > 12288 else 0
     middle = cut // 32 - 256
     return min(2816, max(768, (middle + 2) // 3)) if middle > 768 else 0
 
@@ -300,7 +303,7 @@ def _kernel(packed):
     )
 
 
-def prefill(q, k, v, r, w, *, sinks, offset, group, sliding, sampled=False):
+def prefill(q, k, v, r, w, *, sinks, offset, group, sliding, sampled=False, compact=False):
     packed = isinstance(k, (tuple, list))
     keys, values = (k[0], v[0]) if packed else (k, v)
     n = q.shape[2]
@@ -308,7 +311,7 @@ def prefill(q, k, v, r, w, *, sinks, offset, group, sliding, sampled=False):
     # All earlier complete tiles have zero bias and are fully visible.
     band = mx.contiguous(r @ w)
     cut = 0 if sliding else max(0, min(keys.shape[2], offset - 1023)) // 32 * 32
-    groups = _sample_groups(cut) if sampled else 0
+    groups = _sample_groups(cut, compact=compact) if sampled else 0
     inputs = [
         mx.contiguous(q),
         band,

@@ -108,6 +108,8 @@ class FusedTests(unittest.TestCase):
     def test_sampling_budget(self):
         from inkling_kv.prefill import _sample_groups
 
+        self.assertEqual(_sample_groups(12288, compact=True), 0)
+        self.assertEqual(_sample_groups(1048576, compact=True), 128)
         self.assertEqual(_sample_groups(32768), 0)
         self.assertEqual(_sample_groups(32800), 768)
         for tiles in range(1025, 8705):
@@ -122,7 +124,8 @@ class FusedTests(unittest.TestCase):
         # The first two cases straddle the 1024-tile cutoff. The others
         # exercise unequal bin sizes and both packed tile widths.
         for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit):
-            for tiles, n in ((1024, 17), (1025, 17), (2659, 129), (1883, 385)):
+            for tiles, n in ((1024, 17), (1025, 17), (2659, 129), (1883, 385), (1601, 129)):
+                compact = tiles == 1601
                 with self.subTest(cache=cls.__name__, tiles=tiles, n=n):
                     offset = 32 * tiles + 1023 + 7
                     s = offset + n
@@ -133,13 +136,15 @@ class FusedTests(unittest.TestCase):
                     r, w = random(1, n, 24, 16), random(16, 1024) * 0.1
                     sinks = random(1, 24, n) + 10
                     args = (q, k, v, r, w)
-                    out = attention(*args, sinks=sinks, offset=offset, sampled=True)
+                    out = attention(
+                        *args, sinks=sinks, offset=offset, sampled=True, compact=compact
+                    )
                     if tiles == 1024:
                         dense = attention(*args, sinks=sinks, offset=offset)
                         self.assertTrue(mx.array_equal(out, dense).item())
                     # Independently weight the full FP32 score matrix. This
                     # includes zero mass for every omitted key.
-                    groups = max(768, (tiles - 256 + 2) // 3)
+                    groups = 128 if compact else max(768, (tiles - 256 + 2) // 3)
                     heads = []
                     for h in range(3):
                         mass = [1] * 1024
@@ -151,7 +156,9 @@ class FusedTests(unittest.TestCase):
                         mass.extend([1] * (s - len(mass)))
                         self.assertEqual(sum(mass), s)
                         heads.append(mass)
-                    self.assertTrue(all(any(values) for values in zip(*heads, strict=True)))
+                    self.assertEqual(
+                        all(any(values) for values in zip(*heads, strict=True)), not compact
+                    )
                     weights = mx.array(heads * 8, mx.float32)[None, :, None, :]
                     for start in (0, n - 2):
                         rows = slice(start, start + 2)

@@ -4,8 +4,9 @@ from types import SimpleNamespace
 import mlx.core as mx
 from mlx_vlm.models.cache import ArraysCache, CacheList
 
-from bench.depth_probe import Visit, skip_state
+from bench.depth_probe import Visit
 from inkling_kv import GlobalQuantizedKVCache, SlidingRingKVCache
+from inkling_kv.fold import skip_state
 
 
 def append(entry, length, value):
@@ -57,3 +58,39 @@ class DepthTests(unittest.TestCase):
             x = s.first * sign
             Visit(17, layer, s)(x, [x], None, None)
             self.assertEqual(s.decisions, [skip])
+
+
+class SelectiveTests(unittest.TestCase):
+    def test_streaming_novelty(self):
+        from inkling_kv.fold import Novelty
+
+        plan = Novelty()
+        self.assertFalse(plan.repetitive([1, 2] * 512))
+        self.assertTrue(plan.repetitive([1, 2] * 512))
+        # All within-chunk pairs are familiar. The boundary pair is new.
+        self.assertFalse(plan.repetitive([2, 1] * 512))
+        self.assertFalse(plan.repetitive([1, 1] * 512))
+        # Familiar pairs, sustained sequence of new four-grams.
+        for j in range(1, 9):
+            plan.repetitive([0, j] * 512)
+        run = [v for i in range(8, 0, -1) for v in (0, i)]
+        self.assertFalse(plan.repetitive(run + [0, 8] * 504))
+        for start in range(0, 65536, 1024):
+            self.assertFalse(plan.repetitive(range(start, start + 1024)))
+        self.assertFalse(plan.repetitive([1, 2] * 512))
+        self.assertLess(len(plan.seen), 1024)
+
+    def test_restore_visits_on_interruption(self):
+        from inkling_kv.fold import _VISITS, one_pass
+
+        layer = SimpleNamespace(is_sliding=False, self_attn=SimpleNamespace(compact=False))
+        model = SimpleNamespace(layer_indices=_VISITS, layers=[layer])
+        with (
+            self.assertRaisesRegex(RuntimeError, "stop"),
+            one_pass(model, list(range(48))) as active,
+        ):
+            self.assertTrue(layer.self_attn.compact)
+            self.assertEqual(active, [*range(18), *range(42, 48)])
+            raise RuntimeError("stop")
+        self.assertIs(model.layer_indices, _VISITS)
+        self.assertFalse(layer.self_attn.compact)

@@ -226,7 +226,7 @@ def supports_mpp():
     return str(mx.device_info()["architecture"]).startswith("applegpu_g17")
 
 
-def attention(q, k, v, r, w, *, sinks, offset, sliding=False, sampled=False):
+def attention(q, k, v, r, w, *, sinks, offset, sliding=False, sampled=False, compact=False):
     """Use chronological prefix views returned by the fixed-capacity caches."""
     n = q.shape[2]
     packed = isinstance(k, (tuple, list))
@@ -259,7 +259,17 @@ def attention(q, k, v, r, w, *, sinks, offset, sliding=False, sampled=False):
         from .prefill import prefill
 
         return prefill(
-            q, k, v, r, w, sinks=sinks, offset=offset, group=group, sliding=sliding, sampled=sampled
+            q,
+            k,
+            v,
+            r,
+            w,
+            sinks=sinks,
+            offset=offset,
+            group=group,
+            sliding=sliding,
+            sampled=sampled,
+            compact=compact,
         )
     if sliding:
         raise ValueError("sliding prefill requires Metal 4 on M5 and multiple queries")
@@ -305,6 +315,7 @@ class FusedAttention:
     def __init__(self, original):
         self.original = original
         self.sample_until = 0
+        self.compact = False
 
     def __call__(self, x, key_input=None, value_input=None, cache=None, conv_mask=None):
         a = self.original
@@ -344,6 +355,7 @@ class FusedAttention:
             sinks=sinks,
             offset=offset,
             sliding=a.is_sliding,
+            compact=self.compact,
             sampled=not a.is_sliding and offset + x.shape[1] <= self.sample_until,
         )
         out = out.transpose(0, 2, 1, 3).reshape(1, x.shape[1], -1)

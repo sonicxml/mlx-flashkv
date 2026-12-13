@@ -10,25 +10,7 @@ from bench.document import final_answer
 from bench.needles import grade, make_case
 from bench.run import DEFAULT_MODEL, DEFAULT_REVISION, GpuLock
 from bench.telemetry import Snapshot, git_info, machine_info
-
-
-def skip_state(prev, target):
-    """Append just the current chunk from pass 2, leaving earlier pass 3 KV intact."""
-    from inkling_kv import SlidingRingKVCache
-
-    src, old = prev.caches
-    dst, conv = target.caches
-    if type(src) is not type(dst) or not 0 < dst.offset < src.offset:
-        raise ValueError("misaligned loop state")
-    if isinstance(dst, SlidingRingKVCache):
-        dst.keys, dst.values = src.keys[:], src.values[:]
-        dst._fetched = None
-    else:
-        start, end = dst.offset, src.offset
-        for a, b in zip((*src.keys, *src.values), (*dst.keys, *dst.values), strict=True):
-            b[..., start:end, :] = a[..., start:end, :]
-    dst.offset = src.offset
-    conv.cache = old.cache.copy()
+from inkling_kv.fold import skip_state
 
 
 class Visit:

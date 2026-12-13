@@ -160,6 +160,7 @@ def probe(adapter, target, seed, decode, folder, *, out):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--context", type=int, default=32768)
+    p.add_argument("--attention", choices=("sampled", "selective"), default="sampled")
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--decode", type=int, default=256)
     p.add_argument("--out", type=Path, required=True)
@@ -175,7 +176,7 @@ def main():
             DEFAULT_MODEL,
             revision=DEFAULT_REVISION,
             kv_fit=args.kv_fit,
-            attention="sampled",
+            attention=args.attention,
             kv_bits=4,
             kv_group_size=32,
         )

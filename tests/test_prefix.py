@@ -150,3 +150,29 @@ class SharedTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "reset"):
                     a.prefill([*doc, 5])
             self.assertIsNone(a.cache)
+
+
+class SelectiveTests(unittest.TestCase):
+    def test_geometry_and_fallback(self):
+        for bits, group, chunk in [(None, 32, 1024), (8, 32, 1024), (4, 64, 1024), (4, 32, 512)]:
+            with self.assertRaisesRegex(ValueError, "selective"):
+                InklingKVAdapter(
+                    "test",
+                    attention="selective",
+                    kv_bits=bits,
+                    kv_group_size=group,
+                    prefill_chunk=chunk,
+                )
+        a, b = engine("sampled", 4, 1024), engine("sampled", 4, 1024)
+        a.kv_group_size = b.kv_group_size = 32
+        b.attention = "selective"
+        with self.assertRaises(ValueError), b.shared_prefix([1] * 4096):
+            self.fail()
+        tokens = list(range(4096))
+        a.prefill(tokens)
+        self.assertEqual(b.prefill(tokens)["reduced_chunks"], 0)
+        for left, right in zip(physical(a), physical(b), strict=True):
+            self.assertTrue(mx.array_equal(left, right).item())
+        stats = b.prefill([1] * 4096)
+        self.assertEqual(stats["reduced_chunks"], 2)
+        self.assertTrue(all(entry.caches[0].offset == 4096 for entry in b.cache))

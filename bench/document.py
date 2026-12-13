@@ -47,7 +47,7 @@ def main():
     )
     p.add_argument("--direct", action="store_true", help="prefill the assistant text header")
     p.add_argument("--max-tokens", type=int, default=512)
-    p.add_argument("--attention", choices=("fused", "sampled"), default="sampled")
+    p.add_argument("--attention", choices=("fused", "sampled", "selective"), default="sampled")
     p.add_argument("--kv-bits", type=int, choices=(4, 8), default=4)
     p.add_argument("--kv-fit", action="store_true", help="refine 4-bit affine groups of 32")
     args = p.parse_args()

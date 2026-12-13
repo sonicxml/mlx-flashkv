@@ -28,7 +28,12 @@ from pathlib import Path
 from typing import Any, TypedDict, cast
 
 GB = 1024**3
-APPROXIMATE = ("sampled", "folded")
+APPROXIMATE = ("sampled", "folded", "selective")
+
+
+def _check_selective(mode, bits, group, chunk):
+    if mode == "selective" and ((bits, group) != (4, 32) or chunk not in ("auto", 1024, "1024")):
+        raise ValueError("selective prefill requires 4-bit groups of 32 and 1024-token chunks")
 
 
 class DecodeResult(TypedDict):
@@ -131,6 +136,7 @@ class MlxAdapter(EngineAdapter):
             attention != "reference" and self.name != "inkling-kv"
         ):
             raise ValueError("fused attention requires inkling-kv")
+        _check_selective(attention, kv_bits, kv_group_size, prefill_chunk)
         self.attention = attention
         self.mask_budget_gb = mask_budget_gb
         self.reasoning_effort = reasoning_effort
@@ -298,12 +304,27 @@ class MlxAdapter(EngineAdapter):
                 from inkling_kv.fold import expand
 
                 expand(self.cache)
+        planner = None
+        reduced = 0
+        if self.attention == "selective" and not reused:
+            from inkling_kv.fold import Novelty, one_pass
+
+            planner = Novelty()
         logits = None
         while offset < n:
             c = self._chunk_for(offset, n - offset)
             ids = toks[:, offset - reused : offset - reused + c]
             active = self.cache
-            if self.attention == "folded" and n - offset - c >= 1024:
+            if (
+                planner is not None
+                and n - offset - c >= 1024
+                and planner.repetitive(tokens[offset : offset + c])
+            ):
+                with one_pass(self.lm.model, self.cache) as short:
+                    self.lm(inputs=ids, cache=short, skip_logits=True)
+                # Evaluate all visits, including writes to the skipped passes.
+                reduced += 1
+            elif self.attention == "folded" and n - offset - c >= 1024:
                 from inkling_kv.fold import expand, two_pass
 
                 with two_pass(self.lm.model, self.cache) as active:
@@ -355,6 +376,11 @@ class MlxAdapter(EngineAdapter):
             "first_token": first,
             "chunk_sizes": sorted(set(chunks)),
             "n_chunks": len(chunks),
+            **(
+                {"reduced_chunks": reduced, "reduced_tokens": reduced * 1024}
+                if self.attention == "selective"
+                else {}
+            ),
             "reused_tokens": reused,
         }
 
@@ -485,7 +511,7 @@ class InklingKVAdapter(MlxAdapter):
         """
         from inkling_kv.prefix import Prefix
 
-        if self._shared is not None or self.attention == "reference":
+        if self._shared is not None or self.attention in ("reference", "selective"):
             raise ValueError("shared_prefix requires a single fixed-chunk session")
         chunk = 1024 if self.prefill_chunk == "auto" else int(self.prefill_chunk)
         previous = getattr(self, "_capacity", 0)
@@ -511,8 +537,10 @@ class InklingKVAdapter(MlxAdapter):
         from bench.io_utils import sha256_tokens
         from inkling_kv.prefix import Prefix
 
-        if self._shared is not None or self.attention not in ("sampled", "fused"):
-            raise ValueError("document requires fused or sampled attention and no active session")
+        if self._shared is not None or self.attention not in ("sampled", "fused", "selective"):
+            raise ValueError(
+                "document requires fused, sampled or selective attention and no active session"
+            )
         if not tokens or type(reserve) is not int or reserve <= 1024:
             raise ValueError("need document tokens and reserve > 1024")
         if len(tokens) >= self.lm.config.max_position_embeddings:
@@ -562,6 +590,7 @@ class InklingKVAdapter(MlxAdapter):
 
         if self._shared is not None:
             raise ValueError("cannot switch attention inside shared_prefix")
+        _check_selective(mode, self.kv_bits, self.kv_group_size, self.prefill_chunk)
         if mode not in ("reference", "fused", *APPROXIMATE):
             raise ValueError("unknown attention mode")
         if mode in APPROXIMATE and not supports_mpp():
@@ -703,7 +732,11 @@ class InklingKVAdapter(MlxAdapter):
             identity["kv_fit"] = "affine-ls3-v1"
         if self.attention in APPROXIMATE:
             chunk = 1024 if self.prefill_chunk == "auto" else int(self.prefill_chunk)
-            policy = "coverage-fold2-v1" if self.attention == "folded" else "coverage-v1"
+            policy = {
+                "folded": "coverage-fold2-v1",
+                "sampled": "coverage-v1",
+                "selective": "selective-v1",
+            }[self.attention]
             identity["sampled_policy"] = f"{policy}-chunk-{chunk}"
         return identity
 
