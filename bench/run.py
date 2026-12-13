@@ -116,6 +116,7 @@ def parse_args(argv=None):
     p.add_argument("--ssd-sweep", action="store_true", help="sweep raw reads at 128K")
     p.add_argument("--needles", type=int, default=4)
     p.add_argument("--decode-tokens", type=int, default=128)
+    p.add_argument("--kv-fit", action="store_true", help="refine 4-bit affine groups of 32")
     p.add_argument("--kv-group-size", type=int, choices=(32, 64, 128), default=64)
     p.add_argument("--kv-bits", default="none", choices=["none", "8", "4"])
     p.add_argument(
@@ -170,6 +171,8 @@ def main(argv=None):
         from inkling_kv.slab_io import ReadConfig
 
         ReadConfig(a.ssd_read_threads, a.ssd_read_chunk_mib * 1024**2)
+    if a.kv_fit and a.engine != "inkling-kv":
+        raise ValueError("--kv-fit requires inkling-kv")
     kv_bits = None if a.kv_bits == "none" else int(a.kv_bits)
     out_dir = Path(a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -202,6 +205,7 @@ def main(argv=None):
             revision=a.revision,
             kv_bits=kv_bits,
             kv_group_size=a.kv_group_size,
+            kv_fit=a.kv_fit,
             prefill_chunk=a.prefill_chunk,
             attention=a.attention,
             mask_budget_gb=a.mask_budget_gb,

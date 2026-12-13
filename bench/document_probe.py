@@ -91,6 +91,7 @@ def probe(adapter, target, seed, decode, folder, *, out):
         attention=adapter.attention,
         kv_bits=adapter.kv_bits,
         group=adapter.kv_group_size,
+        kv_fit=adapter.kv_fit,
         document_tokens=len(doc),
         prompt_sha256=sha256_tokens(doc),
         trimmed_filler_tokens=trimmed,
@@ -162,6 +163,7 @@ def main():
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--decode", type=int, default=256)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--kv-fit", action="store_true", help="refine 4-bit affine groups of 32")
     args = p.parse_args()
     if args.context < 4096 or args.context > 1048576 or args.decode < 128:
         p.error("expected 4K to 1M context and at least 128 decode tokens")
@@ -172,6 +174,7 @@ def main():
         adapter = InklingKVAdapter(
             DEFAULT_MODEL,
             revision=DEFAULT_REVISION,
+            kv_fit=args.kv_fit,
             attention="sampled",
             kv_bits=4,
             kv_group_size=32,

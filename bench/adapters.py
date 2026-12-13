@@ -108,6 +108,7 @@ class MlxAdapter(EngineAdapter):
         revision: str | None = None,
         kv_bits: int | None = None,
         kv_group_size: int = 64,
+        kv_fit: bool = False,
         prefill_chunk: int | str = "auto",
         attention: str = "reference",
         mask_budget_gb: float = 6.0,
@@ -120,6 +121,9 @@ class MlxAdapter(EngineAdapter):
         self.revision = revision
         self.kv_bits = kv_bits
         self.kv_group_size = kv_group_size
+        if kv_fit and (self.name != "inkling-kv" or (kv_bits, kv_group_size) != (4, 32)):
+            raise ValueError("kv_fit requires inkling-kv with 4-bit groups of 32")
+        self.kv_fit = kv_fit
         if prefill_chunk != "auto" and int(prefill_chunk) < 1:
             raise ValueError("prefill chunk must be positive")
         self.prefill_chunk = prefill_chunk
@@ -486,7 +490,7 @@ class InklingKVAdapter(MlxAdapter):
         chunk = 1024 if self.prefill_chunk == "auto" else int(self.prefill_chunk)
         previous = getattr(self, "_capacity", 0)
         self._shared = Prefix(
-            tokens, chunk, reserve, self.attention, (self.kv_bits, self.kv_group_size)
+            tokens, chunk, reserve, self.attention, (self.kv_bits, self.kv_group_size, self.kv_fit)
         )
         try:
             yield self
@@ -539,7 +543,7 @@ class InklingKVAdapter(MlxAdapter):
                 chunk,
                 capacity - len(tokens),
                 self.attention,
-                (self.kv_bits, self.kv_group_size),
+                (self.kv_bits, self.kv_group_size, self.kv_fit),
                 document=True,
             )
             shared.capture(self.cache)
@@ -606,7 +610,10 @@ class InklingKVAdapter(MlxAdapter):
             if self._shared.document and len(tokens) >= self.lm.config.max_position_embeddings:
                 raise ValueError("question exceeds model context")
             self._shared.validate(
-                tokens, self.prefill_chunk, self.attention, (self.kv_bits, self.kv_group_size)
+                tokens,
+                self.prefill_chunk,
+                self.attention,
+                (self.kv_bits, self.kv_group_size, self.kv_fit),
             )
             self._capacity = self._shared.capacity
         else:
@@ -692,6 +699,8 @@ class InklingKVAdapter(MlxAdapter):
             "prompt_sha256": self._prompt_sha256 if prompt_sha256 is None else prompt_sha256,
         }
 
+        if self.kv_fit:
+            identity["kv_fit"] = "affine-ls3-v1"
         if self.attention in APPROXIMATE:
             chunk = 1024 if self.prefill_chunk == "auto" else int(self.prefill_chunk)
             policy = "coverage-fold2-v1" if self.attention == "folded" else "coverage-v1"
@@ -768,7 +777,9 @@ class InklingKVAdapter(MlxAdapter):
                 SlidingRingKVCache(self.lm.config.sliding_window_size)
                 if sliding
                 else (
-                    GlobalQuantizedKVCache(self._capacity, self.kv_group_size, bits=self.kv_bits)
+                    GlobalQuantizedKVCache(
+                        self._capacity, self.kv_group_size, bits=self.kv_bits, refine=self.kv_fit
+                    )
                     if self.kv_bits
                     else GlobalKVCache(self._capacity)
                 ),
@@ -1025,7 +1036,7 @@ def make_adapter(engine: str, model: str, **kw) -> EngineAdapter:
             "wired_limit",
         }
         if engine == "inkling-kv":
-            allowed.add("attention")
+            allowed.update(("attention", "kv_fit"))
         adapter = InklingKVAdapter if engine == "inkling-kv" else MlxAdapter
         return adapter(model, **{k: v for k, v in kw.items() if k in allowed})
     if engine == "omlx":

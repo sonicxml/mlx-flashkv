@@ -49,6 +49,7 @@ def main():
     p.add_argument("--max-tokens", type=int, default=512)
     p.add_argument("--attention", choices=("fused", "sampled"), default="sampled")
     p.add_argument("--kv-bits", type=int, choices=(4, 8), default=4)
+    p.add_argument("--kv-fit", action="store_true", help="refine 4-bit affine groups of 32")
     args = p.parse_args()
     if args.max_tokens < 1:
         p.error("max-tokens must be positive")
@@ -57,6 +58,7 @@ def main():
         a = InklingKVAdapter(
             DEFAULT_MODEL,
             revision=DEFAULT_REVISION,
+            kv_fit=args.kv_fit,
             attention=args.attention,
             kv_bits=args.kv_bits,
             kv_group_size=32 if args.kv_bits == 4 else 64,

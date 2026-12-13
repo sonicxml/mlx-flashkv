@@ -132,11 +132,15 @@ class SSDCacheTests(unittest.TestCase):
             "prompt_sha256": "a" * 64,
         }
 
-    def make_cache(self, bits):
+    def make_cache(self, bits, *, fit=False):
         cache = []
         for i in range(48):
             kv = (
-                (GlobalQuantizedKVCache(32, bits=bits) if bits else GlobalKVCache(32))
+                (
+                    GlobalQuantizedKVCache(32, 32 if fit else 64, bits=bits, refine=fit)
+                    if bits
+                    else GlobalKVCache(32)
+                )
                 if i % 6 == 5
                 else SlidingRingKVCache(8)
             )
@@ -168,6 +172,24 @@ class SSDCacheTests(unittest.TestCase):
             f.write(struct.pack("<Q", len(data)) + data)
         with self.assertRaises(SnapshotIntegrityError):
             load(self.path, identity, verify=verify)
+
+    def test_fitted_snapshot_policy(self):
+        for extra in ({}, {"sampled_policy": "test"}):
+            identity = {**self.identity, **extra, "kv_bits": 4, "kv_group_size": 32}
+            fitted = {**identity, "kv_fit": "affine-ls3-v1"}
+            cache = self.make_cache(4, fit=True)
+            save(self.path, cache, mx.array([1]), fitted)
+            with self.assertRaises(SnapshotError):
+                load(self.path, identity, verify=False)
+            restored, _, _ = load(self.path, fitted)
+            kv = restored[5].caches[0]
+            self.assertTrue(kv.refine)
+            x = mx.random.normal((1, 1, 2, 64)).astype(mx.bfloat16)
+            for a, b in zip(
+                kv.update_and_fetch(x, x), cache[5].caches[0].update_and_fetch(x, x), strict=True
+            ):
+                for u, v in zip(a, b, strict=True):
+                    self.assertTrue(mx.array_equal(u, v).item())
 
     def test_roundtrip_bf16_and_quantized(self):
         for bits in (None, 4, 8):
