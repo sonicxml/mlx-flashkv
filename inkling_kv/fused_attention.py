@@ -119,12 +119,13 @@ for (uint b=0;b<4;b++) {
 }
 """
 _PACKED = r"""
-uint k = K[kv*K_strides[1]+j*32+d/4], v = V[kv*V_strides[1]+j*32+d/4];
+uint addr = j*(4*Bits)+d*Bits/32, shift=(d*Bits)%32;
+uint k = K[kv*K_strides[1]+addr] >> shift, v = V[kv*V_strides[1]+addr] >> shift;
 uint a = kv*KS_strides[1]+j*(128/G)+d/G;
 #pragma clang loop unroll(full)
 for (uint b=0;b<4;b++) {
-    kt[z*4+b] = bfloat(float((k>>(8*b))&255)*float(KS[a])+float(KB[a]));
-    vt[z*4+b] = bfloat(float((v>>(8*b))&255)*float(VS[a])+float(VB[a]));
+    kt[z*4+b] = bfloat(float((k>>(Bits*b))&((1u<<Bits)-1))*float(KS[a])+float(KB[a]));
+    vt[z*4+b] = bfloat(float((v>>(Bits*b))&((1u<<Bits)-1))*float(VS[a])+float(VB[a]));
 }
 """
 # Each SIMD group streams every P-th key once for the three sibling heads.
@@ -172,8 +173,15 @@ value=float4(*(const device bfloat4*)(V+kv*V_strides[1]+j*128+d));
 """
 _DECODE_PACKED = r"""
 uint a=kv*KS_strides[1]+j*(128/G)+d/G;
-key=float4(as_type<uchar4>(K[kv*K_strides[1]+j*32+lane]))*float(KS[a])+float(KB[a]);
-value=float4(as_type<uchar4>(V[kv*V_strides[1]+j*32+lane]))*float(VS[a])+float(VB[a]);
+uint addr=j*(4*Bits)+d*Bits/32;
+uint k=K[kv*K_strides[1]+addr], v=V[kv*V_strides[1]+addr];
+auto unpack = [&](uint word) -> float4 {
+    if constexpr (Bits == 4)
+        return float4((uint4(word >> ((d & 4)*4)) >> uint4(0,4,8,12)) & 15u);
+    return float4(as_type<uchar4>(word));
+};
+key=unpack(k)*float(KS[a])+float(KB[a]);
+value=unpack(v)*float(VS[a])+float(VB[a]);
 """
 _REDUCE = r"""
 uint h=threadgroup_position_in_grid.y, d=threadgroup_position_in_grid.x;
@@ -235,7 +243,8 @@ def attention(q, k, v, r, w, *, sinks, offset, sliding=False, sampled=False):
             raise ValueError("invalid scale or bias slab")
     if (
         q.shape != (1, 24, n, 128)
-        or keys.shape != (1, 8, s, 32 if packed else 128)
+        or keys.shape[:3] != (1, 8, s)
+        or keys.shape[-1] not in ((16, 32) if packed else (128,))
         or keys.shape != values.shape
         or r.shape != (1, n, 24, 16)
         or w.shape != (16, 1024)
@@ -263,7 +272,7 @@ def attention(q, k, v, r, w, *, sinks, offset, sliding=False, sampled=False):
         inputs.extend([*k[1:], *v[1:]])
     out = _kernel(packed, n == 1)(
         inputs=inputs,
-        template=[("P", parts), ("G", group)],
+        template=[("P", parts), ("G", group), ("Bits", keys.shape[-1] // 4 if packed else 8)],
         grid=(threads * parts, (n + 7) // 8, 8),
         threadgroup=(threads, 1, 1),
         output_shapes=[(24, parts, 130) if parts > 1 else q.shape],

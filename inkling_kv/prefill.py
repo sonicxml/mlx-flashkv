@@ -68,8 +68,16 @@ return *(const device bfloat4*)(data + head + j*128 + d);
 """
 _PACKED = r"""
 uint index = kv*KS_strides[1] + j*(128/G) + d/G;
-uchar4 bytes = as_type<uchar4>(data[head + j*32 + d/4]);
-return bfloat4(float4(bytes)*float(scales[index]) + float(biases[index]));
+// Each lane needs four consecutive channels. Paired lanes share one
+// 32-bit word at four bits per channel. MLX packs low nibble first.
+uint word = data[head + j*(4*Bits) + d*Bits/32];
+float4 x;
+if constexpr (Bits == 4) {
+    x = float4((uint4(word >> ((d & 4)*4)) >> uint4(0,4,8,12)) & 15u);
+} else {
+    x = float4(as_type<uchar4>(word));
+}
+return bfloat4(x*float(scales[index]) + float(biases[index]));
 """
 
 _BODY = r"""
@@ -322,6 +330,7 @@ def prefill(q, k, v, r, w, *, sinks, offset, group, sliding, sampled=False):
             inputs=[*inputs, state, *scales],
             template=[
                 ("G", group),
+                ("Bits", keys.shape[-1] // 4 if packed else 8),
                 ("BQ", rows),
                 ("Sliding", sliding),
                 ("Sampled", prefix and bool(groups)),

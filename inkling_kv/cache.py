@@ -27,7 +27,7 @@ def _validate_update(cache, keys: mx.array, values: mx.array, group: int | None 
     if group and (
         keys.shape[-1] % group or keys.dtype not in (mx.float16, mx.bfloat16, mx.float32)
     ):
-        raise ValueError(f"8-bit KV requires floating inputs and head dim divisible by {group}")
+        raise ValueError(f"packed KV requires floating inputs and head dim divisible by {group}")
     if cache.keys is not None:
         stored = cache.keys[1] if group else cache.keys
         if (
@@ -72,10 +72,12 @@ class GlobalKVCache(AttentionSinkKVCache):
 
 
 class GlobalQuantizedKVCache(QuantizedKVCache):
-    def __init__(self, capacity: int, group_size: int = 64):
+    def __init__(self, capacity: int, group_size: int = 64, *, bits: int = 8):
+        if type(bits) is not int or bits not in (4, 8):
+            raise ValueError("global KV storage requires 4 or 8 bits")
         if group_size not in (32, 64, 128) or type(group_size) is not int:
             raise ValueError("affine KV group size must be 32, 64 or 128")
-        super().__init__(group_size=group_size, bits=8)
+        super().__init__(group_size=group_size, bits=bits)
         _positive(capacity, "capacity")
         self.capacity = capacity
 
@@ -86,7 +88,7 @@ class GlobalQuantizedKVCache(QuantizedKVCache):
         if self.keys is None:
 
             def allocate(x):
-                shapes = (x.shape[-1] // 4, x.shape[-1] // self.group_size)
+                shapes = (x.shape[-1] * self.bits // 32, x.shape[-1] // self.group_size)
                 prefix = (*x.shape[:2], self.capacity)
                 return (
                     mx.zeros((*prefix, shapes[0]), mx.uint32),

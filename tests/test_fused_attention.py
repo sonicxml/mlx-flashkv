@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import mlx.core as mx
 
@@ -20,7 +21,7 @@ def random(*shape):
 def reference(q, k, v, r, w, *, sinks, offset, sliding=False, mass=None):
     def expand(a):
         if isinstance(a, (tuple, list)):
-            a = mx.dequantize(*a, group_size=128 // a[1].shape[-1], bits=8)
+            a = mx.dequantize(*a, group_size=128 // a[1].shape[-1], bits=a[0].shape[-1] // 4)
         return mx.repeat(a.astype(mx.float32), 3, axis=1)
 
     k, v = expand(k), expand(v)
@@ -41,10 +42,14 @@ def reference(q, k, v, r, w, *, sinks, offset, sliding=False, mass=None):
     return probs[..., :-1] @ v
 
 
+def four_bit(capacity):
+    return GlobalQuantizedKVCache(capacity, bits=4)
+
+
 class FusedTests(unittest.TestCase):
     def test_global(self):
         mx.random.seed(81)
-        for cls in (GlobalKVCache, GlobalQuantizedKVCache):
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit):
             peak = 0
             for n, s in [(1, 1), (1, 7), (7, 7), (17, 255), (1, 1025), (7, 4099), (1, 4099)]:
                 with self.subTest(cache=cls.__name__, n=n, s=s):
@@ -68,6 +73,22 @@ class FusedTests(unittest.TestCase):
                     out = attention(*args, sinks=sinks + 100, offset=s - n)
                     self.assertLess(scalar(mx.max(mx.abs(out))), 1e-25)
             print(cls.__name__, "max absolute error", peak)
+
+    def test_four_bit_group_widths_and_fallback(self):
+        mx.random.seed(132)
+        for group in (32, 64, 128):
+            for n in (1, 19, 129):
+                s = 2089 + n
+                cache = GlobalQuantizedKVCache(s + 37, group, bits=4)
+                k, v = cache.update_and_fetch(random(1, 8, s, 128), random(1, 8, s, 128))
+                q, r = random(1, 24, n, 128), random(1, n, 24, 16)
+                args = (q, k, v, r, random(16, 1024) * 0.1)
+                opts = dict(offset=s - n - 2, sinks=random(1, 24, n))
+                expected = reference(*args, **opts)
+                with patch("inkling_kv.fused_attention.supports_mpp", return_value=False):
+                    fallback = attention(*args, **opts)
+                for actual in (fallback, attention(*args, **opts)):
+                    self.assertLess(scalar(mx.max(mx.abs(actual - expected))), 0.01)
 
     def test_sink_and_gqa(self):
         # Uniform scores. At offset -1 the first query sees only the sink.
@@ -100,7 +121,7 @@ class FusedTests(unittest.TestCase):
         mx.random.seed(52)
         # The first two cases straddle the 1024-tile cutoff. The others
         # exercise unequal bin sizes and both packed tile widths.
-        for cls in (GlobalKVCache, GlobalQuantizedKVCache):
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit):
             for tiles, n in ((1024, 17), (1025, 17), (2659, 129), (1883, 385)):
                 with self.subTest(cache=cls.__name__, tiles=tiles, n=n):
                     offset = 32 * tiles + 1023 + 7
@@ -150,7 +171,7 @@ class FusedTests(unittest.TestCase):
 
     @unittest.skipUnless(supports_mpp(), "requires M5 cooperative tensors")
     def test_sampled_scratch(self):
-        for cls in (GlobalKVCache, GlobalQuantizedKVCache):
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit):
             peaks = []
             for s in (40960, 81920):
                 n = 129
@@ -259,7 +280,7 @@ class FusedTests(unittest.TestCase):
         # Make both extreme distances and the sink carry substantial weight.
         w[0, 0], w[0, -1] = 7, 8
         sinks = mx.full((1, 24, n), 7, q.dtype)
-        for cls in (GlobalKVCache, GlobalQuantizedKVCache):
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit):
             for offset in (30, 31, 960, 961):
                 s = n + offset
                 k, v = cls(s + 5).update_and_fetch(random(1, 8, s, 128), random(1, 8, s, 128))
@@ -297,7 +318,7 @@ class FusedTests(unittest.TestCase):
             self.assertAlmostEqual(scalar(x.min()), 1.0693, delta=0.004)
 
     def test_scratch(self):
-        for cls in (GlobalKVCache, GlobalQuantizedKVCache):
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit):
             for n in (1, 16, 1024):
                 peaks = []
                 for s in (4096, 32768):

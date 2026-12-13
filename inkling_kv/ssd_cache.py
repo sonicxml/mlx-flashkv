@@ -212,11 +212,16 @@ def _validate_manifest(header: dict) -> None:
         raise SnapshotIntegrityError("expected 40 sliding and 8 global visits")
     bits = header["kv_bits"]
     group = header["kv_group_size"]
-    if bits is not None and (bits != 8 or group not in (32, 64, 128) or type(group) is not int):
+    if bits is not None and (
+        type(bits) is not int
+        or bits not in (4, 8)
+        or group not in (32, 64, 128)
+        or type(group) is not int
+    ):
         raise SnapshotIntegrityError("invalid quantization settings")
     for i, v in enumerate(visits):
         sliding = v["kind"] == "SlidingRingKVCache"
-        packed = not sliding and bits == 8
+        packed = not sliding and bits is not None
         rows = v["window"] if sliding else v["capacity"]
         offset = v["offset"]
         if (
@@ -256,7 +261,7 @@ def _validate_manifest(header: dict) -> None:
             raise SnapshotIntegrityError(f"invalid KV layout at {i}")
         parts = [(shape, dtype)]
         if packed:
-            dim = shape[-1] * 4
+            dim = shape[-1] * (32 // bits)
             scale = tensors[f"{i}/keys/1"][1]
             if dim % group or scale not in _FLOATS:
                 raise SnapshotIntegrityError(f"invalid quantized KV at {i}")
@@ -385,7 +390,9 @@ def load(
             elif kind == "GlobalKVCache":
                 kv = GlobalKVCache(visit["capacity"])
             elif kind == "GlobalQuantizedKVCache":
-                kv = GlobalQuantizedKVCache(visit["capacity"], header["kv_group_size"])
+                kv = GlobalQuantizedKVCache(
+                    visit["capacity"], header["kv_group_size"], bits=header["kv_bits"]
+                )
             else:
                 raise SnapshotIntegrityError(f"unknown cache kind {kind}")
             for name in ("keys", "values"):

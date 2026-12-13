@@ -136,7 +136,7 @@ class SSDCacheTests(unittest.TestCase):
         cache = []
         for i in range(48):
             kv = (
-                (GlobalQuantizedKVCache(32) if bits else GlobalKVCache(32))
+                (GlobalQuantizedKVCache(32, bits=bits) if bits else GlobalKVCache(32))
                 if i % 6 == 5
                 else SlidingRingKVCache(8)
             )
@@ -148,7 +148,7 @@ class SSDCacheTests(unittest.TestCase):
         return cache
 
     @settings(max_examples=10, deadline=None)
-    @given(st.sampled_from([None, 8]), st.integers(1, 18), st.integers(0, 47), st.booleans())
+    @given(st.sampled_from([None, 4, 8]), st.integers(1, 18), st.integers(0, 47), st.booleans())
     def test_generated_snapshot(self, bits, length, visit, verify):
         identity = {**self.identity, "kv_bits": bits}
         cache = self.make_cache(bits)
@@ -170,7 +170,7 @@ class SSDCacheTests(unittest.TestCase):
             load(self.path, identity, verify=verify)
 
     def test_roundtrip_bf16_and_quantized(self):
-        for bits in (None, 8):
+        for bits in (None, 4, 8):
             with self.subTest(bits=bits):
                 identity = {**self.identity, "kv_bits": bits}
                 cache = self.make_cache(bits)

@@ -677,7 +677,7 @@ class InklingKVAdapter(MlxAdapter):
                 isinstance(kv, SlidingRingKVCache) != sliding
                 or (sliding and kv.window != cfg.sliding_window_size)
                 or keys.shape[1] != heads
-                or keys.shape[-1] * (4 if packed else 1) != dim
+                or keys.shape[-1] * (32 // kv.bits if packed else 1) != dim
                 or (kv.keys[1] if packed else keys).dtype != mx.bfloat16
             ):
                 raise SnapshotMismatchError(f"KV shape or dtype mismatch at visit {i}")
@@ -697,14 +697,14 @@ class InklingKVAdapter(MlxAdapter):
 
         if len(self.visit_is_sliding) != 48 or sum(self.visit_is_sliding) != 40:
             raise ValueError("Inkling 2 Mini requires 40 sliding and 8 global visits")
-        if self.kv_bits not in (None, 8):
-            raise ValueError("inkling-kv supports bf16 or 8-bit global KV")
+        if self.kv_bits not in (None, 4, 8):
+            raise ValueError("inkling-kv supports bf16, 4-bit or 8-bit global KV")
         return [
             CacheList(
                 SlidingRingKVCache(self.lm.config.sliding_window_size)
                 if sliding
                 else (
-                    GlobalQuantizedKVCache(self._capacity, self.kv_group_size)
+                    GlobalQuantizedKVCache(self._capacity, self.kv_group_size, bits=self.kv_bits)
                     if self.kv_bits
                     else GlobalKVCache(self._capacity)
                 ),

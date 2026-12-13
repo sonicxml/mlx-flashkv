@@ -116,6 +116,7 @@ def parse_args(argv=None):
     p.add_argument("--ssd-sweep", action="store_true", help="sweep raw reads at 128K")
     p.add_argument("--needles", type=int, default=4)
     p.add_argument("--decode-tokens", type=int, default=128)
+    p.add_argument("--kv-group-size", type=int, choices=(32, 64, 128), default=64)
     p.add_argument("--kv-bits", default="none", choices=["none", "8", "4"])
     p.add_argument(
         "--attention",
@@ -200,6 +201,7 @@ def main(argv=None):
             a.model,
             revision=a.revision,
             kv_bits=kv_bits,
+            kv_group_size=a.kv_group_size,
             prefill_chunk=a.prefill_chunk,
             attention=a.attention,
             mask_budget_gb=a.mask_budget_gb,
