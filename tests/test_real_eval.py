@@ -36,3 +36,29 @@ class EvaluationTests(unittest.TestCase):
                     self.assertEqual(answer, max(dict(lookup)[d] for d in ds))
                 elif kind == "join":
                     self.assertEqual(answer, dict(lookup)[ds[-1]])
+
+    def test_decimal_grammar_is_label_blind(self):
+        from types import SimpleNamespace
+
+        import mlx.core as mx
+
+        from bench.real_eval import decimal_answer, decimal_vocabulary
+
+        class Tokenizer:
+            def encode(self, text, add_special_tokens):
+                return [1001] if text == " " else [int(text)]
+
+            def decode(self, ids, **kwargs):
+                return "".join(f"{i:03d}" for i in ids)
+
+        def step(ids):
+            logits = mx.zeros((1, 1, 1002))
+            logits[0, 0, 1000] = 100
+            logits[0, 0, 7 if ids.item() == 1001 else 999] = 42
+            return logits
+
+        tok = Tokenizer()
+        a = SimpleNamespace(tokenizer=tok, _step_logits=step, cache=[])
+        space, choices = decimal_vocabulary(tok)
+        self.assertEqual(choices, list(range(1000)))
+        self.assertEqual(decimal_answer(a, space, mx.array(choices)), ("007999", [7, 999]))

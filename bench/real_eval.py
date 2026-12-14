@@ -182,7 +182,41 @@ def score(text, answer, ended):
     return text.strip().removesuffix(".").replace(",", "") == answer
 
 
+def decimal_vocabulary(tokenizer):
+    """No document or label inputs. All million six-digit strings are possible."""
+    encode = tokenizer.encode
+    triples = [f"{i:03d}" for i in range(1000)]
+    parts = [encode(text, add_special_tokens=False) for text in triples]
+    space = encode(" ", add_special_tokens=False)
+    if (
+        len(space) != 1
+        or any(len(row) != 1 for row in parts)
+        or len({row[0] for row in parts}) != 1000
+    ):
+        raise ValueError("expected Mini decimal vocabulary")
+    if any(tokenizer.decode(row) != s for s, row in zip(triples, parts, strict=True)):
+        raise ValueError("decimal tokens must roundtrip")
+    return space[0], [row[0] for row in parts]
+
+
+def decimal_answer(adapter, space, allowed):
+    """Continue the visible 'Answer:' prefix with a space and two greedy triples."""
+    import mlx.core as mx
+
+    current = mx.array([[space]], dtype=mx.int32)
+    outputs = []
+    for _ in range(2):
+        scores = adapter._step_logits(current)[0, -1]
+        current = allowed[mx.argmax(scores[allowed])].reshape(1, 1)
+        outputs.append(current)
+    mx.eval(outputs, [entry.state for entry in adapter.cache])
+    ids = [int(row.item()) for row in outputs]
+    return adapter.tokenizer.decode(ids, skip_special_tokens=False), ids
+
+
 def run_case(adapter, folder, target, seed):
+    import mlx.core as mx
+
     start = time.perf_counter()
     doc, queries, records = make_case(adapter, folder, target, seed)
     report: dict = dict(
@@ -193,6 +227,9 @@ def run_case(adapter, folder, target, seed):
         prompt_sha256=sha256_tokens(doc),
         prepare_s=time.perf_counter() - start,
     )
+    space, triples = decimal_vocabulary(adapter.tokenizer)
+    allowed = mx.array(triples, dtype=mx.int32)
+    mx.eval(allowed)
     tm.mlx_reset_peak()
     snap = tm.Snapshot()
     with adapter.document(doc, progress=True) as build:
@@ -206,12 +243,23 @@ def run_case(adapter, folder, target, seed):
             wall = time.perf_counter() - start
             if pre["reused_tokens"] != len(doc):
                 raise RuntimeError("document not restored")
+            start = time.perf_counter()
+            number, ids = decimal_answer(adapter, space, allowed)
+            decimal_s = time.perf_counter() - start
+            # Rewind independently before measuring unconstrained generation.
+            again = adapter.prefill(doc + q["suffix"])
+            if again["first_token"] != pre["first_token"]:
+                raise RuntimeError("replay diverged before decoding")
             out = adapter.decode(BUDGET, stop_at_eos=True)
             eos = out["eos_index"]
             text = adapter.tokenizer.decode(out["tokens"][:eos], skip_special_tokens=False)
             q.update(
                 output=text,
-                hit=score(text, q["answer"], eos is not None),
+                free_hit=score(text, q["answer"], eos is not None),
+                number=number,
+                number_tokens=ids,
+                decimal_s=decimal_s,
+                hit=number == q["answer"],
                 decode=out,
                 question_wall_s=wall,
                 prefill=pre,
@@ -219,6 +267,10 @@ def run_case(adapter, folder, target, seed):
     report.update(questions=queries, telemetry=snap.finish())
     report["hits"] = {
         kind: sum(q["hit"] for q in queries if q["kind"] == kind)
+        for kind in ("lookup", "join", "maximum")
+    }
+    report["free_hits"] = {
+        kind: sum(q["free_hit"] for q in queries if q["kind"] == kind)
         for kind in ("lookup", "join", "maximum")
     }
     print(report["hits"], report["telemetry"]["vm"]["swapouts"], flush=True)
@@ -252,6 +304,7 @@ def main():
                 key_bits=adapter.kv_bits,
                 value_bits=adapter.value_bits,
                 budget=BUDGET,
+                protocol="decimal-and-free-v1",
                 corpus=HASHES,
                 seeds=seeds,
                 attention=adapter.attention,
