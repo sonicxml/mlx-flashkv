@@ -57,17 +57,28 @@ def probe(adapter, folder):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--corpus", type=Path, default=Path("results/raw/real/corpus"))
+    p.add_argument("--uniform", action="store_true")
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
     with GpuLock():
-        adapter = DocumentAdapter("bf16")
+        if args.uniform:
+            from bench.real_schedule import UniformAdapter
+
+            adapter = UniformAdapter()
+        else:
+            adapter = DocumentAdapter("bf16")
         try:
             adapter.load()
             rows = list(probe(adapter, args.corpus))
         finally:
             adapter.close()
     report = dict(
-        **git_info(), model=DEFAULT_MODEL, revision=DEFAULT_REVISION, formats=FORMATS, rows=rows
+        **git_info(),
+        uniform=args.uniform,
+        model=DEFAULT_MODEL,
+        revision=DEFAULT_REVISION,
+        formats=FORMATS,
+        rows=rows,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")

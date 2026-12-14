@@ -284,6 +284,7 @@ def main():
         "--context", type=int, choices=(8192, 131072, 262144, 524288, 1048576), required=True
     )
     p.add_argument("--format", choices=FORMATS, required=True)
+    p.add_argument("--schedule", choices=("full", "uniform"), default="full")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--seeds", type=int, nargs="+")
     args = p.parse_args()
@@ -292,7 +293,14 @@ def main():
         p.error("duplicate seed")
     args.out.mkdir(parents=True, exist_ok=True)
     with GpuLock():
-        adapter = DocumentAdapter(args.format)
+        if args.schedule == "full":
+            adapter = DocumentAdapter(args.format)
+        else:
+            if args.format != "4":
+                p.error("experimental schedules require plain 4-bit")
+            from bench.real_schedule import UniformAdapter
+
+            adapter = UniformAdapter()
         try:
             header = dict(
                 **tm.git_info(),
@@ -300,6 +308,7 @@ def main():
                 model=DEFAULT_MODEL,
                 revision=DEFAULT_REVISION,
                 format=args.format,
+                schedule=args.schedule,
                 group=adapter.kv_group_size,
                 key_bits=adapter.kv_bits,
                 value_bits=adapter.value_bits,
