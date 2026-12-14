@@ -114,6 +114,7 @@ class MlxAdapter(EngineAdapter):
         kv_bits: int | None = None,
         kv_group_size: int = 64,
         kv_fit: bool = False,
+        terminal_kv: bool = False,
         prefill_chunk: int | str = "auto",
         attention: str = "reference",
         mask_budget_gb: float = 6.0,
@@ -128,6 +129,15 @@ class MlxAdapter(EngineAdapter):
         self.kv_group_size = kv_group_size
         if kv_fit and (self.name != "inkling-kv" or (kv_bits, kv_group_size) != (4, 32)):
             raise ValueError("kv_fit requires inkling-kv with 4-bit groups of 32")
+        if terminal_kv and (
+            attention != "sampled"
+            or kv_bits != 4
+            or kv_group_size != 32
+            or prefill_chunk not in ("auto", 1024, "1024")
+            or kv_fit
+        ):
+            raise ValueError("terminal KV requires sampled plain 4-bit group 32, chunk 1024")
+        self.terminal_kv = terminal_kv
         self.kv_fit = kv_fit
         if prefill_chunk != "auto" and int(prefill_chunk) < 1:
             raise ValueError("prefill chunk must be positive")
@@ -306,6 +316,7 @@ class MlxAdapter(EngineAdapter):
                 expand(self.cache)
         planner = None
         reduced = 0
+        terminal_writes = 0
         if self.attention == "selective" and not reused:
             from inkling_kv.fold import Novelty, one_pass
 
@@ -316,6 +327,19 @@ class MlxAdapter(EngineAdapter):
             ids = toks[:, offset - reused : offset - reused + c]
             active = self.cache
             if (
+                self.terminal_kv
+                and self.attention == "sampled"
+                and shared is None
+                and offset
+                and c == 1024
+                and n - offset - c >= 1024
+            ):
+                from inkling_kv.terminal import terminal_write
+
+                with terminal_write(self.lm.model):
+                    self.lm(inputs=ids, cache=self.cache, skip_logits=True)
+                terminal_writes += 1
+            elif (
                 planner is not None
                 and n - offset - c >= 1024
                 and planner.repetitive(tokens[offset : offset + c])
@@ -376,6 +400,7 @@ class MlxAdapter(EngineAdapter):
             "first_token": first,
             "chunk_sizes": sorted(set(chunks)),
             "n_chunks": len(chunks),
+            **({"terminal_writes": terminal_writes} if self.terminal_kv else {}),
             **(
                 {"reduced_chunks": reduced, "reduced_tokens": reduced * 1024}
                 if self.attention == "selective"

@@ -285,6 +285,7 @@ def main():
     )
     p.add_argument("--format", choices=FORMATS, required=True)
     p.add_argument("--schedule", choices=("full", "uniform"), default="full")
+    p.add_argument("--terminal-kv", action="store_true")
     p.add_argument("--correction", type=Path)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--seeds", type=int, nargs="+")
@@ -304,6 +305,9 @@ def main():
             from bench.real_schedule import UniformAdapter
 
             adapter = UniformAdapter(args.correction)
+        if args.terminal_kv and (args.schedule != "full" or args.format != "4"):
+            p.error("terminal KV requires the full 4-bit schedule")
+        adapter.terminal_kv = args.terminal_kv
         try:
             header = dict(
                 **tm.git_info(),
@@ -312,6 +316,7 @@ def main():
                 revision=DEFAULT_REVISION,
                 format=args.format,
                 schedule=args.schedule,
+                terminal_kv=args.terminal_kv,
                 correction_sha256=getattr(getattr(adapter, "correction", None), "sha256", None),
                 group=adapter.kv_group_size,
                 key_bits=adapter.kv_bits,
