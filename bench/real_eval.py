@@ -1,0 +1,235 @@
+"""Blind document ingestion and strict visible short answers on mixed prose and code."""
+
+import argparse
+import json
+import random
+import re
+import time
+from pathlib import Path
+
+from bench import telemetry as tm
+from bench.adapters import InklingKVAdapter
+from bench.document import split_chat
+from bench.io_utils import sha256_tokens
+from bench.real_corpus import HASHES, background
+from bench.run import DEFAULT_MODEL, DEFAULT_REVISION, GpuLock
+
+SEEDS = (27183, 55217, 70439, 11681, 83903)
+DEPTHS = (0.02, 0.217, 0.448, 0.548, 0.768, 0.976)
+SITES = [
+    "Redwood",
+    "Cobalt",
+    "Alpine",
+    "Orchid",
+    "Falcon",
+    "Juniper",
+    "Willow",
+    "Indigo",
+    "Birch",
+    "Maple",
+    "Copper",
+    "Lotus",
+]
+TEAMS = [
+    "Cedar",
+    "Aspen",
+    "Coral",
+    "Atlas",
+    "Pearl",
+    "Bronze",
+    "Flint",
+    "Jade",
+    "Laurel",
+    "Iris",
+    "Finch",
+    "Mist",
+]
+FORMATS = {"bf16": (None, 64), "8": (8, 64), "4": (4, 32)}
+BUDGET = 64
+
+
+def tasks(seed):
+    rng = random.Random(seed)
+    sites = rng.sample(SITES, 6)
+    teams = rng.sample(TEAMS, 6)
+    codes = rng.sample(range(100000, 1000000), 6)
+    records, questions = [], []
+    for i, (site, team, code) in enumerate(zip(sites, teams, codes, strict=True)):
+        depth = DEPTHS[i] + rng.uniform(-0.01, 0.01)
+        remote = (
+            DEPTHS[(i + 3) % 6]
+            + (0.023 if (i + 3) % 6 < 3 else -0.023)
+            + rng.uniform(-0.005, 0.005)
+        )
+        records.extend(
+            [
+                (depth, f"The {site} depot's inventory number is {code}."),
+                (remote, f"Team {team} is assigned to the {site} depot."),
+            ]
+        )
+        questions.extend(
+            [
+                ("lookup", [depth], f"What is the inventory number of the {site} depot?", code),
+                (
+                    "join",
+                    [remote, depth],
+                    f"What is the inventory number of the depot assigned to Team {team}?",
+                    code,
+                ),
+            ]
+        )
+    for i in range(3):
+        j = i + 3
+        a, b = rng.sample([sites[i], sites[j]], 2)
+        questions.append(
+            (
+                "maximum",
+                [questions[i * 2][1][0], questions[j * 2][1][0]],
+                f"Which inventory number is larger, the one at the {a} depot "
+                f"or the one at the {b} depot? Give the larger number.",
+                max(codes[i], codes[j]),
+            )
+        )
+    rng.shuffle(questions)
+    return sorted(records), questions
+
+
+def make_case(adapter, folder, target, seed):
+    intro, question = split_chat(adapter, "Use the following collection as reference material.")
+    records, questions = tasks(seed)
+    queries = []
+    for kind, depths, q, answer in questions:
+        suffix = question(
+            "\n\n" + q + " Reply with only the six digits, without explanation.", direct=True
+        )
+        suffix += adapter.tokenizer.encode("Answer:", add_special_tokens=False)
+        queries.append(
+            dict(kind=kind, depths=depths, question=q, answer=str(answer), suffix=suffix)
+        )
+    n = target - max(len(q["suffix"]) for q in queries) - BUDGET
+    inserts = [
+        (int(n * d), adapter.tokenizer.encode("\n\n" + text + "\n\n", add_special_tokens=False))
+        for d, text in records
+    ]
+    filler = background(folder, n - len(intro) - sum(len(t) for _, t in inserts), seed)
+    doc = intro.copy()
+    cursor = 0
+    for pos, ids in inserts:
+        count = pos - len(doc)
+        if count <= 0:
+            raise ValueError("records overlap")
+        doc.extend(filler[cursor : cursor + count])
+        cursor += count
+        doc.extend(ids)
+    doc.extend(filler[cursor:])
+    if len(doc) != n or any(doc[i : i + len(t)] != t for i, t in inserts):
+        raise ValueError("lost document entry")
+    return doc, queries, records
+
+
+def score(text, answer, ended):
+    """A single visible number. Reject reasoning, extra guesses and truncation."""
+    text = text.removesuffix("<|end_message|>")
+    if not ended or not re.fullmatch(r"\s*[0-9]{3},?[0-9]{3}\.?\s*", text):
+        return False
+    return text.strip().removesuffix(".").replace(",", "") == answer
+
+
+def run_case(adapter, folder, target, seed):
+    start = time.perf_counter()
+    doc, queries, records = make_case(adapter, folder, target, seed)
+    report: dict = dict(
+        target=target,
+        seed=seed,
+        document_tokens=len(doc),
+        records=records,
+        prompt_sha256=sha256_tokens(doc),
+        prepare_s=time.perf_counter() - start,
+    )
+    tm.mlx_reset_peak()
+    snap = tm.Snapshot()
+    with adapter.document(doc, progress=True) as build:
+        report.update(build=build, prefill_telemetry=snap.finish(), cache=adapter.kv_nbytes())
+        print(
+            f"    {build['ready_s']:.2f}s ready, {len(queries)} independent questions", flush=True
+        )
+        for q in queries:
+            start = time.perf_counter()
+            pre = adapter.prefill(doc + q["suffix"])
+            wall = time.perf_counter() - start
+            if pre["reused_tokens"] != len(doc):
+                raise RuntimeError("document not restored")
+            out = adapter.decode(BUDGET, stop_at_eos=True)
+            eos = out["eos_index"]
+            text = adapter.tokenizer.decode(out["tokens"][:eos], skip_special_tokens=False)
+            q.update(
+                output=text,
+                hit=score(text, q["answer"], eos is not None),
+                decode=out,
+                question_wall_s=wall,
+                prefill=pre,
+            )
+    report.update(questions=queries, telemetry=snap.finish())
+    report["hits"] = {
+        kind: sum(q["hit"] for q in queries if q["kind"] == kind)
+        for kind in ("lookup", "join", "maximum")
+    }
+    print(report["hits"], report["telemetry"]["vm"]["swapouts"], flush=True)
+    return report
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--corpus", type=Path, default=Path("results/raw/real/corpus"))
+    p.add_argument(
+        "--context", type=int, choices=(8192, 131072, 262144, 524288, 1048576), required=True
+    )
+    p.add_argument("--format", choices=FORMATS, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--seeds", type=int, nargs="+")
+    args = p.parse_args()
+    seeds = args.seeds or list(SEEDS[: 3 if args.context == 1048576 else 5])
+    if len(set(seeds)) != len(seeds):
+        p.error("duplicate seed")
+    args.out.mkdir(parents=True, exist_ok=True)
+    bits, group = FORMATS[args.format]
+    with GpuLock():
+        adapter = InklingKVAdapter(
+            DEFAULT_MODEL,
+            revision=DEFAULT_REVISION,
+            kv_bits=bits,
+            kv_group_size=group,
+            attention="sampled",
+        )
+        try:
+            header = dict(
+                **tm.git_info(),
+                machine=tm.machine_info(),
+                model=DEFAULT_MODEL,
+                revision=DEFAULT_REVISION,
+                format=args.format,
+                group=group,
+                budget=BUDGET,
+                corpus=HASHES,
+                seeds=seeds,
+                attention=adapter.attention,
+            )
+            adapter.load()
+            adapter.generate(adapter.encode_chat("Hello"), 8)
+            adapter.reset()
+            for seed in seeds:
+                path = args.out / f"{args.context}-{args.format}-{seed}.json"
+                if path.exists():
+                    raise FileExistsError(path)
+                print(f"{args.format} {args.context} seed {seed}", flush=True)
+                row = run_case(adapter, args.corpus, args.context, seed)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(dict(**header, **row), allow_nan=False) + "\n")
+                tmp.replace(path)
+                adapter.reset()
+        finally:
+            adapter.close()
+
+
+if __name__ == "__main__":
+    main()
