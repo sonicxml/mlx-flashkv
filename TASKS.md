@@ -25,3 +25,5 @@
 - [x] Fit 4-bit KV at fixed storage and compare logit drift, visible recall and both SSD paths.
 - [ ] Reduce time on diverse documents where every chunk introduces new token pairs.
 - [ ] Check recall on facts expressed with familiar vocabulary and test ordering across more seeds before promoting selective mode.
+- [x] Freeze mixed-document inputs, multi-hop and comparison questions, visible scoring, and five-seed sweeps through 512K with three seeds at 1M.
+- [x] Measure asymmetric KV and logit drift. Keep both mixed widths experimental.

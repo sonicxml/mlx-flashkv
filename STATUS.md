@@ -1118,3 +1118,7 @@ goldens and both 4K replay formats. The default regression comparison
 between `1903cae` and `e0837eb` passed with two valid pairs and no
 noisy metrics. Fixed and EOS-aware throughput changed by −0.10% and
 −0.23% in BF16 and +0.20% and +0.07% in 8-bit.
+
+## Real-document evaluation
+
+[Protocol, scores and run commands](REAL_EVAL.md) supersede synthetic filler as the headline benchmark. All five formats ran on five identical seeds per length at 128K, 256K and 512K. At 1M four formats ran three seeds each. BF16 KV exceeds capacity. The 1M mean/worst visible score for plain 4-bit was 37.8%/26.7% with both unrestricted and decimal output. K8/V4 scored 31.1%/26.7% and K4/V8 scored 35.6%/26.7%. Plain 4-bit is the quality and memory control. The earlier selective mode remains a repetition experiment only.
