@@ -10,8 +10,13 @@ def shortened(offset, size, stop):
 
 
 class UniformAdapter(DocumentAdapter):
-    def __init__(self):
+    def __init__(self, weights=None):
         super().__init__("4")
+        self.correction = None
+        if weights is not None:
+            from inkling_kv.correction import Correction
+
+            self.correction = Correction.load(weights)
         self.stop = 0
         self.reduced = 0
 
@@ -33,6 +38,8 @@ class UniformAdapter(DocumentAdapter):
 
         with one_pass(self.lm.model, self.cache) as active:
             self.lm(inputs=ids, cache=active, skip_logits=True)
+        if self.correction is not None:
+            self.correction.apply(self.cache, ids.shape[1])
 
     def _step_logits(self, ids):
         if self.stop and shortened(self.cache[0].caches[0].offset, ids.shape[1], self.stop):

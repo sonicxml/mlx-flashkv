@@ -58,13 +58,16 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--corpus", type=Path, default=Path("results/raw/real/corpus"))
     p.add_argument("--uniform", action="store_true")
+    p.add_argument("--correction", type=Path)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
+    if args.correction and not args.uniform:
+        p.error("KV correction requires the uniform schedule")
     with GpuLock():
         if args.uniform:
             from bench.real_schedule import UniformAdapter
 
-            adapter = UniformAdapter()
+            adapter = UniformAdapter(args.correction)
         else:
             adapter = DocumentAdapter("bf16")
         try:
@@ -75,6 +78,7 @@ def main():
     report = dict(
         **git_info(),
         uniform=args.uniform,
+        correction_sha256=getattr(getattr(adapter, "correction", None), "sha256", None),
         model=DEFAULT_MODEL,
         revision=DEFAULT_REVISION,
         formats=FORMATS,

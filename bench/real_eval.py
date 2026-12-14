@@ -285,9 +285,12 @@ def main():
     )
     p.add_argument("--format", choices=FORMATS, required=True)
     p.add_argument("--schedule", choices=("full", "uniform"), default="full")
+    p.add_argument("--correction", type=Path)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--seeds", type=int, nargs="+")
     args = p.parse_args()
+    if args.correction and args.schedule != "uniform":
+        p.error("KV correction requires the uniform schedule")
     seeds = args.seeds or list(SEEDS[: 3 if args.context == 1048576 else 5])
     if len(set(seeds)) != len(seeds):
         p.error("duplicate seed")
@@ -300,7 +303,7 @@ def main():
                 p.error("experimental schedules require plain 4-bit")
             from bench.real_schedule import UniformAdapter
 
-            adapter = UniformAdapter()
+            adapter = UniformAdapter(args.correction)
         try:
             header = dict(
                 **tm.git_info(),
@@ -309,6 +312,7 @@ def main():
                 revision=DEFAULT_REVISION,
                 format=args.format,
                 schedule=args.schedule,
+                correction_sha256=getattr(getattr(adapter, "correction", None), "sha256", None),
                 group=adapter.kv_group_size,
                 key_bits=adapter.kv_bits,
                 value_bits=adapter.value_bits,
