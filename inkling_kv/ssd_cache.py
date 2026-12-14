@@ -79,6 +79,8 @@ def save(path, cache, last, identity):
     visits = []
     for i, cl in enumerate(cache):
         kv, conv = cl.caches
+        if isinstance(kv, GlobalQuantizedKVCache) and kv.bits != kv.value_bits:
+            raise SnapshotMismatchError("asymmetric KV is in-memory only")
         visit = {
             "kind": type(kv).__name__,
             "offset": kv.offset,

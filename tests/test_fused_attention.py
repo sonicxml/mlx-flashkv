@@ -46,10 +46,38 @@ def four_bit(capacity):
     return GlobalQuantizedKVCache(capacity, bits=4)
 
 
+def k8v4(capacity):
+    return GlobalQuantizedKVCache(capacity, 32, bits=8, value_bits=4)
+
+
+def k4v8(capacity):
+    return GlobalQuantizedKVCache(capacity, 32, bits=4, value_bits=8)
+
+
 class FusedTests(unittest.TestCase):
+    def test_asymmetric_append_and_fallback(self):
+        for factory, widths in ((k4v8, (4, 8)), (k8v4, (8, 4))):
+            cache = factory(98)
+            for length in (43, 17):
+                x, y = random(1, 8, length, 128), random(1, 8, length, 128)
+                k, v = cache.update_and_fetch(x, y)
+                for parts, src, bits in zip((k, v), (x, y), widths, strict=True):
+                    expected = mx.quantize(src, group_size=32, bits=bits)
+                    for slab, new in zip(parts, expected, strict=True):
+                        self.assertTrue(mx.array_equal(slab[..., -length:, :], new).item())
+            args = (random(1, 24, 17, 128), k, v, random(1, 17, 24, 16), random(16, 1024) * 0.1)
+            opts = dict(offset=41, sinks=random(1, 24, 17))
+            with patch("inkling_kv.fused_attention.supports_mpp", return_value=False):
+                actual = attention(*args, **opts)
+            self.assertLess(scalar(mx.max(mx.abs(actual - reference(*args, **opts)))), 0.01)
+        with self.assertRaises(ValueError):
+            GlobalQuantizedKVCache(8, value_bits=6)
+        with self.assertRaises(ValueError):
+            GlobalQuantizedKVCache(8, 32, bits=4, value_bits=8, refine=True)
+
     def test_global(self):
         mx.random.seed(81)
-        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit):
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit, k8v4, k4v8):
             peak = 0
             for n, s in [(1, 1), (1, 7), (7, 7), (17, 255), (1, 1025), (7, 4099), (1, 4099)]:
                 with self.subTest(cache=cls.__name__, n=n, s=s):
@@ -123,7 +151,7 @@ class FusedTests(unittest.TestCase):
         mx.random.seed(52)
         # The first two cases straddle the 1024-tile cutoff. The others
         # exercise unequal bin sizes and both packed tile widths.
-        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit):
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit, k8v4, k4v8):
             for tiles, n in ((1024, 17), (1025, 17), (2659, 129), (1883, 385), (1601, 129)):
                 compact = tiles == 1601
                 with self.subTest(cache=cls.__name__, tiles=tiles, n=n):
@@ -178,7 +206,7 @@ class FusedTests(unittest.TestCase):
 
     @unittest.skipUnless(supports_mpp(), "requires M5 cooperative tensors")
     def test_sampled_scratch(self):
-        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit):
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit, k8v4, k4v8):
             peaks = []
             for s in (40960, 81920):
                 n = 129
@@ -287,7 +315,7 @@ class FusedTests(unittest.TestCase):
         # Make both extreme distances and the sink carry substantial weight.
         w[0, 0], w[0, -1] = 7, 8
         sinks = mx.full((1, 24, n), 7, q.dtype)
-        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit):
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit, k8v4, k4v8):
             for offset in (30, 31, 960, 961):
                 s = n + offset
                 k, v = cls(s + 5).update_and_fetch(random(1, 8, s, 128), random(1, 8, s, 128))
@@ -325,7 +353,7 @@ class FusedTests(unittest.TestCase):
             self.assertAlmostEqual(scalar(x.min()), 1.0693, delta=0.004)
 
     def test_scratch(self):
-        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit):
+        for cls in (GlobalKVCache, GlobalQuantizedKVCache, four_bit, k8v4, k4v8):
             for n in (1, 16, 1024):
                 peaks = []
                 for s in (4096, 32768):

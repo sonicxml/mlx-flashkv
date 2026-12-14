@@ -75,7 +75,7 @@ uint index = kv*KS_strides[1] + j*(128/G) + d/G;
 // 32-bit word at four bits per channel. MLX packs low nibble first.
 uint word = data[head + j*(4*Bits) + d*Bits/32];
 float4 x;
-if constexpr (Bits == 4) {
+if (Bits == 4) {
     x = float4((uint4(word >> ((d & 4)*4)) >> uint4(0,4,8,12)) & 15u);
 } else {
     x = float4(as_type<uchar4>(word));
@@ -289,9 +289,11 @@ def _kernel(packed):
     if packed:
         names.extend(["KS", "KB", "VS", "VB"])
         body = (
-            body.replace("// PARAMS", ", const device bfloat* scales, const device bfloat* biases")
-            .replace("/* KQ */", ", KS, KB")
-            .replace("/* VQ */", ", VS, VB")
+            body.replace(
+                "// PARAMS", ", uint Bits, const device bfloat* scales, const device bfloat* biases"
+            )
+            .replace("/* KQ */", ", KBits, KS, KB")
+            .replace("/* VQ */", ", VBits, VS, VB")
         )
     return mx.fast.metal_kernel(
         name=f"mini_mpp_{int(packed)}",
@@ -333,7 +335,8 @@ def prefill(q, k, v, r, w, *, sinks, offset, group, sliding, sampled=False, comp
             inputs=[*inputs, state, *scales],
             template=[
                 ("G", group),
-                ("Bits", keys.shape[-1] // 4 if packed else 8),
+                ("KBits", keys.shape[-1] // 4 if packed else 8),
+                ("VBits", values.shape[-1] // 4 if packed else 8),
                 ("BQ", rows),
                 ("Sliding", sliding),
                 ("Sampled", prefix and bool(groups)),

@@ -44,8 +44,55 @@ TEAMS = [
     "Finch",
     "Mist",
 ]
-FORMATS = {"bf16": (None, 64), "8": (8, 64), "4": (4, 32)}
+FORMATS = {
+    "bf16": (None, None, 64),
+    "8": (8, 8, 64),
+    "4": (4, 4, 32),
+    "k8v4": (8, 4, 32),
+    "k4v8": (4, 8, 32),
+}
 BUDGET = 64
+
+
+class DocumentAdapter(InklingKVAdapter):
+    """Keep mixed-width sessions isolated from symmetric snapshots and reference SDPA."""
+
+    def __init__(self, format_name):
+        k, v, group = FORMATS[format_name]
+        super().__init__(
+            DEFAULT_MODEL,
+            revision=DEFAULT_REVISION,
+            kv_bits=k,
+            kv_group_size=group,
+            attention="sampled",
+        )
+        self.value_bits = v
+
+    def _make_cache(self):
+        if self.value_bits == self.kv_bits:
+            return super()._make_cache()
+        if self.attention != "sampled":
+            raise ValueError("mixed precision requires sampled attention in this probe")
+        from mlx_vlm.models.cache import CacheList
+
+        from inkling_kv import GlobalQuantizedKVCache
+
+        caches = super()._make_cache()
+        for i, entry in enumerate(caches):
+            kv, conv = entry.caches
+            if isinstance(kv, GlobalQuantizedKVCache):
+                caches[i] = CacheList(
+                    GlobalQuantizedKVCache(
+                        kv.capacity, kv.group_size, bits=kv.bits, value_bits=self.value_bits
+                    ),
+                    conv,
+                )
+        return caches
+
+    def _snapshot_identity(self, prompt_sha256=None):
+        if self.value_bits != self.kv_bits:
+            raise ValueError("asymmetric KV is in-memory only")
+        return super()._snapshot_identity(prompt_sha256)
 
 
 def tasks(seed):
@@ -192,15 +239,8 @@ def main():
     if len(set(seeds)) != len(seeds):
         p.error("duplicate seed")
     args.out.mkdir(parents=True, exist_ok=True)
-    bits, group = FORMATS[args.format]
     with GpuLock():
-        adapter = InklingKVAdapter(
-            DEFAULT_MODEL,
-            revision=DEFAULT_REVISION,
-            kv_bits=bits,
-            kv_group_size=group,
-            attention="sampled",
-        )
+        adapter = DocumentAdapter(args.format)
         try:
             header = dict(
                 **tm.git_info(),
@@ -208,7 +248,9 @@ def main():
                 model=DEFAULT_MODEL,
                 revision=DEFAULT_REVISION,
                 format=args.format,
-                group=group,
+                group=adapter.kv_group_size,
+                key_bits=adapter.kv_bits,
+                value_bits=adapter.value_bits,
                 budget=BUDGET,
                 corpus=HASHES,
                 seeds=seeds,

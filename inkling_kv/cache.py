@@ -72,12 +72,23 @@ class GlobalKVCache(AttentionSinkKVCache):
 
 
 class GlobalQuantizedKVCache(QuantizedKVCache):
-    def __init__(self, capacity: int, group_size: int = 64, *, bits: int = 8, refine=False):
+    def __init__(
+        self,
+        capacity: int,
+        group_size: int = 64,
+        *,
+        bits: int = 8,
+        value_bits: int | None = None,
+        refine=False,
+    ):
         if type(bits) is not int or bits not in (4, 8):
             raise ValueError("global KV storage requires 4 or 8 bits")
         if group_size not in (32, 64, 128) or type(group_size) is not int:
             raise ValueError("affine KV group size must be 32, 64 or 128")
-        if refine and (bits, group_size) != (4, 32):
+        self.value_bits = bits if value_bits is None else value_bits
+        if type(self.value_bits) is not int or self.value_bits not in (4, 8):
+            raise ValueError("global values require 4 or 8 bits")
+        if refine and (bits, self.value_bits, group_size) != (4, 4, 32):
             raise ValueError("affine refinement requires 4-bit groups of 32")
         self.refine = refine
         super().__init__(group_size=group_size, bits=bits)
@@ -92,8 +103,8 @@ class GlobalQuantizedKVCache(QuantizedKVCache):
             raise ValueError("quantized global KV capacity exceeded")
         if self.keys is None:
 
-            def allocate(x):
-                shapes = (x.shape[-1] * self.bits // 32, x.shape[-1] // self.group_size)
+            def allocate(x, width):
+                shapes = (x.shape[-1] * width // 32, x.shape[-1] // self.group_size)
                 prefix = (*x.shape[:2], self.capacity)
                 return (
                     mx.zeros((*prefix, shapes[0]), mx.uint32),
@@ -101,16 +112,24 @@ class GlobalQuantizedKVCache(QuantizedKVCache):
                     mx.zeros((*prefix, shapes[1]), x.dtype),
                 )
 
-            self.keys, self.values = allocate(keys), allocate(values)
-        if not self.refine:
+            self.keys, self.values = allocate(keys, self.bits), allocate(values, self.value_bits)
+        if not self.refine and self.bits == self.value_bits:
             return super().update_and_fetch(keys, values)
 
         from .fit import fit
 
         stop = self.offset + keys.shape[2]
-        for parts, data in ((self.keys, keys), (self.values, values)):
+        for parts, data, width in (
+            (self.keys, keys, self.bits),
+            (self.values, values, self.value_bits),
+        ):
             assert parts is not None
-            for slab, new in zip(parts, fit(data), strict=True):
+            packed = (
+                fit(data)
+                if self.refine
+                else mx.quantize(data, group_size=self.group_size, bits=width)
+            )
+            for slab, new in zip(parts, packed, strict=True):
                 slab[..., self.offset : stop, :] = new
         self.offset = stop
         return self.state

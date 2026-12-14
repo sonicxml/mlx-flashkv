@@ -10,30 +10,41 @@ from bench.run import BENCH, DEFAULT_MODEL, DEFAULT_REVISION, GpuLock
 from bench.telemetry import git_info
 
 
+def log_distribution(adapter, ids, n):
+    import mlx.core as mx
+
+    adapter._capacity = len(ids) + 16
+    adapter.cache = adapter._make_cache()
+    try:
+        logits = adapter._step_logits(mx.array([ids]))[0, -n:].astype(mx.float32)
+        result = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        mx.eval(result)
+        return result
+    finally:
+        adapter.reset()
+
+
+def drift(ref, test):
+    import mlx.core as mx
+
+    kl = mx.sum(mx.exp(ref) * (ref - test), axis=-1)
+    agree = mx.argmax(ref, axis=-1) == mx.argmax(test, axis=-1)
+    return {"mean_kl_nats": mx.mean(kl).item(), "same_top1": mx.sum(agree).item()}
+
+
 def measure(adapter, ids, n):
     """Score the last n positions in a single causal forward pass per setting."""
-    import mlx.core as mx
 
     def distribution(bits, refine):
         adapter.kv_bits = bits
         adapter.kv_fit = refine
-        adapter._capacity = len(ids) + 16
-        adapter.cache = adapter._make_cache()
-        try:
-            logits = adapter._step_logits(mx.array([ids]))[0, -n:].astype(mx.float32)
-            result = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-            mx.eval(result)
-            return result
-        finally:
-            adapter.reset()
+        return log_distribution(adapter, ids, n)
 
     ref = distribution(None, False)
-    result = {}
-    for name, refine in (("mlx", False), ("fit", True)):
-        test = distribution(4, refine)
-        kl = mx.sum(mx.exp(ref) * (ref - test), axis=-1)
-        agree = mx.argmax(ref, axis=-1) == mx.argmax(test, axis=-1)
-        result[name] = {"mean_kl_nats": mx.mean(kl).item(), "same_top1": mx.sum(agree).item()}
+    result = {
+        name: drift(ref, distribution(4, refine))
+        for name, refine in (("mlx", False), ("fit", True))
+    }
     return dict(input_sha256=sha256_tokens(ids), tokens=len(ids), scored=n, **result)
 
 

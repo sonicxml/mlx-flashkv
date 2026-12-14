@@ -173,6 +173,16 @@ class SSDCacheTests(unittest.TestCase):
         with self.assertRaises(SnapshotIntegrityError):
             load(self.path, identity, verify=verify)
 
+    def test_asymmetric_snapshot_rejected_before_write(self):
+        cache = self.make_cache(8)
+        mixed = GlobalQuantizedKVCache(32, 32, bits=8, value_bits=4)
+        x = mx.ones((1, 1, 13, 64), mx.bfloat16)
+        mixed.update_and_fetch(x, x)
+        cache[5] = CacheList(mixed, cache[5].caches[1])
+        with self.assertRaises(SnapshotMismatchError):
+            save(self.path, cache, mx.array([1]), self.identity)
+        self.assertFalse(self.path.exists())
+
     def test_fitted_snapshot_policy(self):
         for extra in ({}, {"sampled_policy": "test"}):
             identity = {**self.identity, **extra, "kv_bits": 4, "kv_group_size": 32}
