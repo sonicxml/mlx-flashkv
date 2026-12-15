@@ -1122,3 +1122,7 @@ noisy metrics. Fixed and EOS-aware throughput changed by −0.10% and
 ## Real-document evaluation
 
 [Protocol, scores and run commands](REAL_EVAL.md) supersede synthetic filler as the headline benchmark. All five formats ran on five identical seeds per length at 128K, 256K and 512K. At 1M four formats ran three seeds each. BF16 KV exceeds capacity. The 1M mean/worst visible score for plain 4-bit was 37.8%/26.7% with both unrestricted and decimal output. K8/V4 scored 31.1%/26.7% and K4/V8 scored 35.6%/26.7%. Plain 4-bit is the quality and memory control. The earlier selective mode remains a repetition experiment only.
+
+## First-read prefill under a recall constraint
+
+[Full 1M profile, roofline and candidate measurements](REAL_PREFILL.md) cover all 1,024 chunks and 54 additional document builds. Opt-in `--terminal-kv` cut the mean from 1,474.46 to 1,419.34 seconds. Peak Metal stayed at 28.79 GiB with no swapouts. All 540 answer streams across both modes and all lengths matched plain 4-bit. The two reduced-depth strategies averaged 479.32 and 498.90 seconds at 1M and scored 9/45 each. Both failed the paired recall gate. The ten-minute target remains open.

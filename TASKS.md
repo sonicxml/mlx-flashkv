@@ -13,7 +13,7 @@
 - [ ] Repeat both cold reload modes at 256K with the optimized runtime. Verify zero swapouts across the whole case.
 - [x] Compare tile, strided and adaptive sampling against full attention. Keep approximation opt-in.
 - [x] Run sampled 512K 8-bit generation. Verify 4/4 recall, zero swapouts and bounded scratch.
-- [ ] Evaluate sampled prefill on broader long-document tasks beyond synthetic recall.
+- [x] Evaluate sampled prefill on real background documents with distant multi-hop and aggregation tasks.
 - [x] Check working-set headroom and run a full 1M session with 4-bit KV, including byte checks on both SSD paths.
 - [x] Measure document preparation, follow-up and cold restart separately through 1M. Grade direct visible output separately.
 - [x] Measure adaptive pass skipping independently through 256K. Keep it out of persistent sessions.
@@ -23,7 +23,10 @@
 - [ ] Test diverse questions, long variable suffixes and multi-document workloads before generalizing the reuse results.
 - [x] Time selective ingestion at 1M and measure the cost of the fallback on project text.
 - [x] Fit 4-bit KV at fixed storage and compare logit drift, visible recall and both SSD paths.
-- [ ] Reduce time on diverse documents where every chunk introduces new token pairs.
+- [x] Reduce time on diverse documents with all three passes and equal answer streams through 1M.
 - [ ] Check recall on facts expressed with familiar vocabulary and test ordering across more seeds before promoting selective mode.
 - [x] Freeze mixed-document inputs, multi-hop and comparison questions, visible scoring, and five-seed sweeps through 512K with three seeds at 1M.
 - [x] Measure asymmetric KV and logit drift. Keep both mixed widths experimental.
+- [x] Profile all 1M chunks and evaluate two fixed reduced-depth policies, including a calibrated KV projection. Reject both for recall loss.
+- [x] Audit final-layer KV writes against cache payloads and continuation tokens and add a paired real-document gate.
+- [ ] Reach ten minutes with preserved quality. Test a model trained for fewer recurrent passes on independently held-out documents.

@@ -2,6 +2,8 @@
 
 **One million tokens on a 48 GB Mac.** The [real-document benchmark](REAL_EVAL.md) mixes 27 books and two codebases. Plain 4-bit KV with sampled attention averaged **24m 34s** for 1M ingestion across three seeds, peaked at 28.79 GiB Metal and recorded zero system swapouts. It answered **17/45** questions correctly, including only **2/18** distant joins. These results do not establish reliable million-token comprehension.
 
+The [full-depth optimization](REAL_PREFILL.md) cut that mean to **23m 39s** while matching every generated answer token across all 18 documents. Two strategies under ten minutes scored only 9/45 each. No candidate met both goals.
+
 See the [full comparison](results/real_documents.json) for 87 runs at 128K through 1M. The earlier [repetition experiment](results/phase3b_selective.json) used synthetic filler. Its speedup did not transfer to project text.
 
 In an earlier synthetic SSD replay test on M5 Pro, [the full-window test](results/phase3b_million.json) processed a 1,048,268-token document in 24m 7s. Adding the question and generation used all 1,048,576 positions. The 10.20 GiB SSD snapshot reopened with verification in 3.51s. A direct follow-up on the loaded document reached its first token in 2.01s and returned four correct name–code pairs. Peak Metal was 28.42 GiB, with zero system swapouts.
@@ -139,7 +141,9 @@ overflow. It never truncates your document. The first run reserves
 which follow-ups also need at least 1,024 spare rows. The model's
 position limit still applies even when capacity is larger.
 
-For highly repetitive inputs, try the experimental mode with a separate snapshot.
+Use `--terminal-kv` with the default sampled 4-bit document settings to skip unused last-layer work on interior chunks. This option keeps the existing snapshot format and all three recurrent passes. It cannot be combined with `--kv-fit`.
+
+The following legacy experiment applies to highly repetitive inputs only.
 
 ```sh
 uv run python -m bench.document document.txt --attention selective \
@@ -232,8 +236,8 @@ For additional options run `uv run python -m bench.run --help`. The optional oML
 
 ## Limitations and roadmap
 
-**Full global attention still takes quadratic prefill time.** Fused, sampled and folded modes use 1,024-token auto chunks. For 8-bit KV the full-history projection is 65.45 minutes at 1M. Sampled mode caps the zero-bias prefix at 96K keys per query head. Beyond 272K prefix keys some positions can be omitted by every head sharing the same KV. The measured 512K run peaked at 27.36 GiB Metal. The sampled 1M projection is 23.81 minutes at 35.86 GiB, close to the recommended working set of 37.44 GiB.
+**Full global attention still takes quadratic prefill time.** Fused, sampled and folded modes use 1,024-token auto chunks. For 8-bit KV the full-history projection is 65.45 minutes at 1M. Sampled mode caps the zero-bias prefix at 96K keys per query head. Beyond 272K prefix keys some positions can be omitted by every head sharing the same KV. The measured 512K run peaked at 27.36 GiB Metal. The [measured 8-bit 1M runs](REAL_EVAL.md) averaged 25.01 minutes at 35.81 GiB and encountered system swapouts.
 
-**Raw read estimates cover global KV only.** At [17 KiB per token](SPEC.md), one million tokens need 17.4 GB of 8-bit global KV including scales and biases. At the roughly 10–11.4 GB/s seen in the 128K raw read sweep, the data transfer alone would take about 1.5–2 seconds. This extrapolation excludes verification, other session state and decode. The measured 1M result above uses 4-bit KV with 32-value groups.
+**Raw read estimates cover global KV only.** At [17 KiB per token](SPEC.md), one million tokens need 17.4 GB of 8-bit global KV including scales and biases. At the roughly 10–11.4 GB/s seen in the 128K raw read sweep, the data transfer alone would take about 1.5–2 seconds. This extrapolation excludes verification, other session state and decode. The 1M document control uses 4-bit KV with 32-value groups.
 
 **Quality remains open.** The document command supports independent questions on the same saved prefix. The benchmark establishes recall on individual synthetic prompts. It does not measure broader comprehension, general instruction following or perplexity. The 256K and 512K direct responses returned the correct pairs but missed the requested alphabetical ordering.

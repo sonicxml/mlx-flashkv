@@ -4,6 +4,7 @@ Git LFS stores the JSON files. Run `git lfs pull` if a file contains a pointer i
 
 | Report | What it measures |
 | --- | --- |
+| [Real prefill profile and experiments](real_prefill.json) | Full 1M profile, 54 candidate runs, paired scores, [calibrated correction](real_correction.npz), failed gates and regression checks |
 | [Real document evaluation](real_documents.json) | Mixed documents, strict visible scores, all five KV configurations, drift and regression checks |
 | [Split KV](phase2_measurements.json) | Prefill, decode and memory counters for BF16 and 8-bit global KV |
 | [Initial snapshots](phase3_ssd_measurements.json) | Cold save and restore before the slab reader |
