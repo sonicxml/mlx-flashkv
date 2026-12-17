@@ -123,4 +123,4 @@ The harness handles one sequence at a time. It has no request scheduler.
 
 ## License
 
-No license has been chosen yet.
+This project is released under the [MIT License](LICENSE).
