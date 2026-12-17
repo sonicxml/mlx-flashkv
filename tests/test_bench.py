@@ -40,6 +40,35 @@ class AdapterTests(unittest.TestCase):
         assert isinstance(a, InklingKVAdapter)
         self.assertEqual(a.kv_group_size, 32)
 
+    def test_fused_prefill_restores_cache_limit_on_failure(self):
+        adapter = InklingKVAdapter("test", attention="fused")
+        with (
+            patch.object(adapter, "_make_cache", side_effect=RuntimeError("abort")),
+            patch.object(mx, "set_cache_limit", return_value=1024) as limit,
+            self.assertRaisesRegex(RuntimeError, "abort"),
+        ):
+            adapter.prefill([1, 2])
+        limit.assert_called_with(1024)
+
+    def test_sampled_prompt_boundary_and_cleanup(self):
+        adapter = InklingKVAdapter("test", attention="sampled")
+        layer = Mock(is_sliding=False)
+        adapter.lm = Mock()
+        adapter.lm.model.layers = [layer]
+
+        def stop():
+            self.assertEqual(layer.self_attn.sample_until, 32768 - 1024)
+            raise RuntimeError("stop")
+
+        with (
+            patch.object(adapter, "_make_cache", side_effect=stop),
+            self.assertRaisesRegex(RuntimeError, "stop"),
+        ):
+            adapter.prefill([1] * 32768)
+        self.assertEqual(layer.self_attn.sample_until, 0)
+        with self.assertRaises(ValueError):
+            run.main(["--engine", "inkling-kv", "--attention", "sampled", "--golden-save"])
+
     def test_invalid_layout(self):
         a = InklingKVAdapter("test")
         a.visit_is_sliding = [True] * 48

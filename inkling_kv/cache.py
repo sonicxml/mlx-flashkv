@@ -27,7 +27,7 @@ def _validate_update(cache, keys: mx.array, values: mx.array, group: int | None 
     if group and (
         keys.shape[-1] % group or keys.dtype not in (mx.float16, mx.bfloat16, mx.float32)
     ):
-        raise ValueError(f"8-bit KV requires floating inputs and head dim divisible by {group}")
+        raise ValueError(f"packed KV requires floating inputs and head dim divisible by {group}")
     if cache.keys is not None:
         stored = cache.keys[1] if group else cache.keys
         if (
@@ -72,21 +72,39 @@ class GlobalKVCache(AttentionSinkKVCache):
 
 
 class GlobalQuantizedKVCache(QuantizedKVCache):
-    def __init__(self, capacity: int, group_size: int = 64):
+    def __init__(
+        self,
+        capacity: int,
+        group_size: int = 64,
+        *,
+        bits: int = 8,
+        value_bits: int | None = None,
+        refine=False,
+    ):
+        if type(bits) is not int or bits not in (4, 8):
+            raise ValueError("global KV storage requires 4 or 8 bits")
         if group_size not in (32, 64, 128) or type(group_size) is not int:
             raise ValueError("affine KV group size must be 32, 64 or 128")
-        super().__init__(group_size=group_size, bits=8)
+        self.value_bits = bits if value_bits is None else value_bits
+        if type(self.value_bits) is not int or self.value_bits not in (4, 8):
+            raise ValueError("global values require 4 or 8 bits")
+        if refine and (bits, self.value_bits, group_size) != (4, 4, 32):
+            raise ValueError("affine refinement requires 4-bit groups of 32")
+        self.refine = refine
+        super().__init__(group_size=group_size, bits=bits)
         _positive(capacity, "capacity")
         self.capacity = capacity
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
         _validate_update(self, keys, values, self.group_size)
+        if self.refine and keys.dtype != mx.bfloat16:
+            raise ValueError("affine refinement requires BF16 inputs")
         if self.offset + keys.shape[2] > self.capacity:
             raise ValueError("quantized global KV capacity exceeded")
         if self.keys is None:
 
-            def allocate(x):
-                shapes = (x.shape[-1] // 4, x.shape[-1] // self.group_size)
+            def allocate(x, width):
+                shapes = (x.shape[-1] * width // 32, x.shape[-1] // self.group_size)
                 prefix = (*x.shape[:2], self.capacity)
                 return (
                     mx.zeros((*prefix, shapes[0]), mx.uint32),
@@ -94,8 +112,27 @@ class GlobalQuantizedKVCache(QuantizedKVCache):
                     mx.zeros((*prefix, shapes[1]), x.dtype),
                 )
 
-            self.keys, self.values = allocate(keys), allocate(values)
-        return super().update_and_fetch(keys, values)
+            self.keys, self.values = allocate(keys, self.bits), allocate(values, self.value_bits)
+        if not self.refine and self.bits == self.value_bits:
+            return super().update_and_fetch(keys, values)
+
+        from .fit import fit
+
+        stop = self.offset + keys.shape[2]
+        for parts, data, width in (
+            (self.keys, keys, self.bits),
+            (self.values, values, self.value_bits),
+        ):
+            assert parts is not None
+            packed = (
+                fit(data)
+                if self.refine
+                else mx.quantize(data, group_size=self.group_size, bits=width)
+            )
+            for slab, new in zip(parts, packed, strict=True):
+                slab[..., self.offset : stop, :] = new
+        self.offset = stop
+        return self.state
 
 
 class SlidingRingKVCache(AttentionSinkKVCache):

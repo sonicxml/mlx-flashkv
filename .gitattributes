@@ -2,3 +2,4 @@ results/*.json filter=lfs diff=lfs merge=lfs -text
 results/*.jsonl filter=lfs diff=lfs merge=lfs -text
 results/**/*.json filter=lfs diff=lfs merge=lfs -text
 results/**/*.jsonl filter=lfs diff=lfs merge=lfs -text
+results/real_correction.npz filter=lfs diff=lfs merge=lfs -text

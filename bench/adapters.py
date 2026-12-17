@@ -28,6 +28,12 @@ from pathlib import Path
 from typing import Any, TypedDict, cast
 
 GB = 1024**3
+APPROXIMATE = ("sampled", "folded", "selective")
+
+
+def _check_selective(mode, bits, group, chunk):
+    if mode == "selective" and ((bits, group) != (4, 32) or chunk not in ("auto", 1024, "1024")):
+        raise ValueError("selective prefill requires 4-bit groups of 32 and 1024-token chunks")
 
 
 class DecodeResult(TypedDict):
@@ -107,7 +113,10 @@ class MlxAdapter(EngineAdapter):
         revision: str | None = None,
         kv_bits: int | None = None,
         kv_group_size: int = 64,
+        kv_fit: bool = False,
+        terminal_kv: bool = False,
         prefill_chunk: int | str = "auto",
+        attention: str = "reference",
         mask_budget_gb: float = 6.0,
         reasoning_effort: str = "none",
         wired_limit: str = "recommended",
@@ -118,9 +127,27 @@ class MlxAdapter(EngineAdapter):
         self.revision = revision
         self.kv_bits = kv_bits
         self.kv_group_size = kv_group_size
+        if kv_fit and (self.name != "inkling-kv" or (kv_bits, kv_group_size) != (4, 32)):
+            raise ValueError("kv_fit requires inkling-kv with 4-bit groups of 32")
+        if terminal_kv and (
+            attention != "sampled"
+            or kv_bits != 4
+            or kv_group_size != 32
+            or prefill_chunk not in ("auto", 1024, "1024")
+            or kv_fit
+        ):
+            raise ValueError("terminal KV requires sampled plain 4-bit group 32, chunk 1024")
+        self.terminal_kv = terminal_kv
+        self.kv_fit = kv_fit
         if prefill_chunk != "auto" and int(prefill_chunk) < 1:
             raise ValueError("prefill chunk must be positive")
         self.prefill_chunk = prefill_chunk
+        if attention not in ("fused", "reference", *APPROXIMATE) or (
+            attention != "reference" and self.name != "inkling-kv"
+        ):
+            raise ValueError("fused attention requires inkling-kv")
+        _check_selective(attention, kv_bits, kv_group_size, prefill_chunk)
+        self.attention = attention
         self.mask_budget_gb = mask_budget_gb
         self.reasoning_effort = reasoning_effort
         self.model: Any = None
@@ -130,10 +157,15 @@ class MlxAdapter(EngineAdapter):
         self._last: Any = None  # last sampled token (mx.array)
         self._first_token: int | None = None
 
+    _shared: Any = None
+
     # ------------------------------------------------------------- loading
     def load(self) -> dict[str, Any]:
         import mlx.core as mx
         from huggingface_hub import snapshot_download
+
+        if self._shared is not None:
+            raise ValueError("cannot reload the model inside shared_prefix")
 
         path = Path(self.model_id)
         if not path.exists():
@@ -173,6 +205,8 @@ class MlxAdapter(EngineAdapter):
         eos = gen_cfg.get("eos_token_id", cfg.get("eos_token_id"))
         self.eos_ids = set(eos if isinstance(eos, list) else [eos]) - {None}
         tc = self.lm.config
+        if isinstance(self, InklingKVAdapter) and self.attention != "reference":
+            self.set_attention(self.attention)
         self.n_heads = tc.num_attention_heads
         self.layer_indices = list(tc.layer_indices)
         self.visit_is_sliding = [tc.layer_is_sliding(i) for i in self.layer_indices]
@@ -217,6 +251,8 @@ class MlxAdapter(EngineAdapter):
     def reset(self) -> None:
         import mlx.core as mx
 
+        if self._shared is not None:
+            self._shared.saved = None
         self.cache = None
         self._last = self._first_token = None
         mx.clear_cache()
@@ -243,6 +279,8 @@ class MlxAdapter(EngineAdapter):
     def _chunk_for(self, offset: int, remaining: int) -> int:
         if self.prefill_chunk != "auto":
             return min(int(self.prefill_chunk), remaining)
+        if isinstance(self, InklingKVAdapter) and self.attention != "reference":
+            return min(1024, remaining)
         # Inkling's global layers materialise a dense bf16 additive mask of
         # shape [1, H, chunk, S]. Keep it under mask_budget_gb.
         budget = self.mask_budget_gb * GB
@@ -261,25 +299,82 @@ class MlxAdapter(EngineAdapter):
 
         self._last = self._first_token = None
         self.cache = self._make_cache()
-        toks = mx.array(list(tokens), dtype=mx.int32)[None]
-        n = toks.shape[1]
-        offset = 0
+        shared = self._shared
+        reused = shared.offset if shared is not None and shared.saved is not None else 0
+        toks = mx.array(list(tokens[reused:]), dtype=mx.int32)[None]
+        n = len(tokens)
+        offset = reused
         chunks = []
         mx.synchronize()
         t0 = time.perf_counter()
+        if reused:
+            shared.restore(self.cache)
+            remaining = n - offset
+            if self.attention == "folded" and remaining - self._chunk_for(offset, remaining) < 1024:
+                from inkling_kv.fold import expand
+
+                expand(self.cache)
+        planner = None
+        reduced = 0
+        terminal_writes = 0
+        if self.attention == "selective" and not reused:
+            from inkling_kv.fold import Novelty, one_pass
+
+            planner = Novelty()
         logits = None
         while offset < n:
             c = self._chunk_for(offset, n - offset)
-            logits = self._step_logits(toks[:, offset : offset + c])
+            ids = toks[:, offset - reused : offset - reused + c]
+            active = self.cache
+            if (
+                self.terminal_kv
+                and self.attention == "sampled"
+                and shared is None
+                and offset
+                and c == 1024
+                and n - offset - c >= 1024
+            ):
+                from inkling_kv.terminal import terminal_write
+
+                with terminal_write(self.lm.model):
+                    self.lm(inputs=ids, cache=self.cache, skip_logits=True)
+                terminal_writes += 1
+            elif (
+                planner is not None
+                and n - offset - c >= 1024
+                and planner.repetitive(tokens[offset : offset + c])
+            ):
+                with one_pass(self.lm.model, self.cache) as short:
+                    self.lm(inputs=ids, cache=short, skip_logits=True)
+                # Evaluate all visits, including writes to the skipped passes.
+                reduced += 1
+            elif self.attention == "folded" and n - offset - c >= 1024:
+                from inkling_kv.fold import expand, two_pass
+
+                with two_pass(self.lm.model, self.cache) as active:
+                    self.lm(inputs=ids, cache=active, skip_logits=True)
+                # Switch once, before the first chunk touching the last
+                # 1024 tokens. All decode calls retain the full visit list.
+                remaining = n - offset - c
+                if remaining - self._chunk_for(offset + c, remaining) < 1024:
+                    expand(self.cache)
+            else:
+                logits = self._step_logits(ids)
             if offset + c < n:
-                mx.eval([cl.state for cl in self.cache])
-                mx.clear_cache()
+                mx.eval([cl.state for cl in active])
+                if shared is not None and offset + c == shared.offset:
+                    shared.capture(active)
+                if self.attention == "reference":
+                    mx.clear_cache()
             offset += c
             chunks.append(c)
-            if progress and len(chunks) % 8 == 0:
+            if progress and offset < n and len(chunks) % 8 == 0:
                 el = time.perf_counter() - t0
                 print(
-                    f"    prefill {offset}/{n} tok  {el:.1f}s  {offset / el:.0f} tok/s", flush=True
+                    f"    prefill {offset}/{n} tok  {el:.1f}s  {(offset - reused) / el:.0f} tok/s "
+                    f"peak {mx.get_peak_memory() / GB:.2f} GiB  "
+                    f"ETA {el * (n - offset) / (offset - reused):.0f}s at average rate",
+                    flush=True,
                 )
         if logits is None:
             raise ValueError("prefill() needs at least one prompt token")
@@ -305,6 +400,13 @@ class MlxAdapter(EngineAdapter):
             "first_token": first,
             "chunk_sizes": sorted(set(chunks)),
             "n_chunks": len(chunks),
+            **({"terminal_writes": terminal_writes} if self.terminal_kv else {}),
+            **(
+                {"reduced_chunks": reduced, "reduced_tokens": reduced * 1024}
+                if self.attention == "selective"
+                else {}
+            ),
+            "reused_tokens": reused,
         }
 
     # ------------------------------------------------------------- decode
@@ -395,11 +497,12 @@ class MlxAdapter(EngineAdapter):
             ttft_s=round(p["prefill_s"], 4),
             decode_s=round(d["decode_s"], 4),
             decode_tok_s=round(d["decode_tok_s"], 2) if d["decode_tok_s"] else None,
-            prefill_tok_s=round(n / p["prefill_s"], 1),
+            prefill_tok_s=round((n - p["reused_tokens"]) / p["prefill_s"], 1),
             eos_index=d["eos_index"],
             extra={
                 "chunk_sizes": p["chunk_sizes"],
                 "n_chunks": p["n_chunks"],
+                "reused_tokens": p["reused_tokens"],
                 "mlx_cache_gb_before_clear": p["mlx_cache_gb_before_clear"],
                 **kv,
             },
@@ -414,28 +517,192 @@ class MlxAdapter(EngineAdapter):
 
 
 class InklingKVAdapter(MlxAdapter):
-    """Same attention arithmetic with fixed global capacity and sliding rings.
+    """Fixed global capacity, optional fused global attention and sliding rings.
 
     generate() reserves prompt plus requested decode capacity. Direct prefill()
     leaves at least 1,024 decode slots; exceeding capacity raises explicitly.
-    Use --mask-budget-gb 1.5 for 128K on the 48 GB benchmark machine: the
-    upstream dense relative mask remains a separate transient memory cost.
+    Use --mask-budget-gb 1.5 for 128K with reference attention on the 48 GB Mac.
     """
 
     name = "inkling-kv"
 
+    @contextlib.contextmanager
+    def shared_prefix(self, tokens: Sequence[int], *, reserve: int = 4096):
+        """Share complete body chunks across serial calls with full tokenized prompts.
+
+        Reserve covers the unshared suffix plus decode space (at least 1024).
+        The first call builds the checkpoint. reset() drops it. Exit leaves
+        only the latest sequence available for decode or snapshot.
+        """
+        from inkling_kv.prefix import Prefix
+
+        if self._shared is not None or self.attention in ("reference", "selective"):
+            raise ValueError("shared_prefix requires a single fixed-chunk session")
+        chunk = 1024 if self.prefill_chunk == "auto" else int(self.prefill_chunk)
+        previous = getattr(self, "_capacity", 0)
+        self._shared = Prefix(
+            tokens, chunk, reserve, self.attention, (self.kv_bits, self.kv_group_size, self.kv_fit)
+        )
+        try:
+            yield self
+        finally:
+            self._shared = None
+            self._capacity = previous
+
+    @contextlib.contextmanager
+    def document(
+        self, tokens: Sequence[int], *, snapshot=None, reserve=4096, progress=False, verify=True
+    ):
+        """Build or verify a document-only checkpoint and answer independent questions.
+
+        Pass full document-plus-question token sequences to generate(). Unlike
+        shared_prefix(), this defines a separate prefill boundary. Snapshot
+        files contain the document only. No previous question is restored.
+        """
+        from bench.io_utils import sha256_tokens
+        from inkling_kv.prefix import Prefix
+
+        if self._shared is not None or self.attention not in ("sampled", "fused", "selective"):
+            raise ValueError(
+                "document requires fused, sampled or selective attention and no active session"
+            )
+        if not tokens or type(reserve) is not int or reserve <= 1024:
+            raise ValueError("need document tokens and reserve > 1024")
+        if len(tokens) >= self.lm.config.max_position_embeddings:
+            raise ValueError("document leaves no context for a question")
+        path = Path(snapshot) if snapshot is not None else None
+        previous = getattr(self, "_capacity", 0)
+        self.reset()
+        try:
+            started = time.perf_counter()
+            stats: dict[str, Any] = {}
+            if path is not None and path.exists():
+                stats["load"] = self.load_kv(
+                    path, prompt_sha256=sha256_tokens(tokens), verify=verify
+                )
+                capacity = min(
+                    entry.caches[0].capacity
+                    for entry in self.cache
+                    if hasattr(entry.caches[0], "capacity")
+                )
+            else:
+                capacity = self._capacity = len(tokens) + reserve
+                stats["prefill"] = self.prefill(tokens, progress=progress)
+                if path is not None:
+                    stats["save"] = self.save_kv(path)
+            chunk = 1024 if self.prefill_chunk == "auto" else int(self.prefill_chunk)
+            shared = Prefix(
+                tokens,
+                chunk,
+                capacity - len(tokens),
+                self.attention,
+                (self.kv_bits, self.kv_group_size, self.kv_fit),
+                document=True,
+            )
+            shared.capture(self.cache)
+            self._shared = shared
+            stats["ready_s"] = time.perf_counter() - started
+            yield stats
+        finally:
+            self._shared = None
+            self._capacity = previous
+            self.reset()
+
+    def set_attention(self, mode):
+        from inkling_kv.experts import PrefillMoE
+        from inkling_kv.fused_attention import FusedAttention, supports_mpp
+        from inkling_kv.residual import PrefillController, PrefillConvolution
+
+        if self._shared is not None:
+            raise ValueError("cannot switch attention inside shared_prefix")
+        _check_selective(mode, self.kv_bits, self.kv_group_size, self.prefill_chunk)
+        if mode not in ("reference", "fused", *APPROXIMATE):
+            raise ValueError("unknown attention mode")
+        if mode in APPROXIMATE and not supports_mpp():
+            raise ValueError("sampled attention requires M5 cooperative tensors")
+        if (
+            self.cache is not None
+            and mode != self.attention
+            and (mode in APPROXIMATE or self.attention in APPROXIMATE)
+        ):
+            raise ValueError("reset the cache before switching sampled attention")
+
+        def select(module, wrapper):
+            original = module.original if isinstance(module, wrapper) else module
+            return wrapper(original) if mode != "reference" else original
+
+        for layer in self.lm.model.layers:
+            if supports_mpp():
+                layer.mlp = select(layer.mlp, PrefillMoE)
+                layer.attn_sconv = select(layer.attn_sconv, PrefillConvolution)
+                layer.mlp_sconv = select(layer.mlp_sconv, PrefillConvolution)
+                if hasattr(layer, "controllers"):
+                    for name, controller in layer.controllers.items():
+                        layer.controllers[name] = select(controller, PrefillController)
+            elif layer.is_sliding:
+                continue
+            layer.self_attn = select(layer.self_attn, FusedAttention)
+        self.attention = mode
+
     def generate(self, tokens, max_tokens, stop_at_eos=True, user_text=None, progress=False):
-        self._capacity = len(tokens) + max_tokens + 1
+        if (
+            self._shared is not None
+            and self._shared.document
+            and len(tokens) + max_tokens > self.lm.config.max_position_embeddings
+        ):
+            raise ValueError("question and answer exceed model context")
+        capacity = len(tokens) + max_tokens + 1
+        if self._shared is not None and capacity > self._shared.capacity:
+            raise ValueError("shared prefix capacity exceeded")
+        self._capacity = capacity
         return super().generate(
             tokens, max_tokens, stop_at_eos=stop_at_eos, user_text=user_text, progress=progress
         )
 
     def prefill(self, tokens, progress=False):
-        self._capacity = max(getattr(self, "_capacity", 0), len(tokens) + 1024)
+        if self._shared is not None:
+            if self._shared.document and len(tokens) >= self.lm.config.max_position_embeddings:
+                raise ValueError("question exceeds model context")
+            self._shared.validate(
+                tokens,
+                self.prefill_chunk,
+                self.attention,
+                (self.kv_bits, self.kv_group_size, self.kv_fit),
+            )
+            self._capacity = self._shared.capacity
+        else:
+            self._capacity = max(getattr(self, "_capacity", 0), len(tokens) + 1024)
         from bench.io_utils import sha256_tokens
 
         self._prompt_sha256 = sha256_tokens(tokens)
-        return super().prefill(tokens, progress=progress)
+        if self.attention == "reference":
+            return super().prefill(tokens, progress=progress)
+
+        import mlx.core as mx
+
+        # Reuse similarly sized workspaces between chunks, then clear before
+        # decode. Respect a tighter allocator limit installed by the caller.
+        limit = 2 * GB
+        # Keep at least the final 1024 prompt queries dense, even when
+        # the last chunk is short. Decode always scans the full history.
+        sampled = []
+        if self.attention in APPROXIMATE:
+            sampled = [layer.self_attn for layer in self.lm.model.layers if not layer.is_sliding]
+        previous = mx.set_cache_limit(limit)
+        try:
+            for attention in sampled:
+                attention.sample_until = max(0, len(tokens) - 1024)
+            if previous < limit:
+                mx.set_cache_limit(previous)
+            return super().prefill(tokens, progress=progress)
+        except Exception:
+            if self._shared is not None:
+                self.reset()
+            raise
+        finally:
+            for attention in sampled:
+                attention.sample_until = 0
+            mx.set_cache_limit(previous)
 
     def _checkpoint(self) -> Callable[[], None] | None:
         """Keep MLX graph references for one unscheduled step of a single sequence."""
@@ -475,7 +742,7 @@ class InklingKVAdapter(MlxAdapter):
         return rollback
 
     def _snapshot_identity(self, prompt_sha256=None):
-        return {
+        identity = {
             "model_repo": self.model_id,
             "model_revision": self.revision,
             "quantization": json.loads((self.model_path / "config.json").read_text()).get(
@@ -486,6 +753,18 @@ class InklingKVAdapter(MlxAdapter):
             "prompt_sha256": self._prompt_sha256 if prompt_sha256 is None else prompt_sha256,
         }
 
+        if self.kv_fit:
+            identity["kv_fit"] = "affine-ls3-v1"
+        if self.attention in APPROXIMATE:
+            chunk = 1024 if self.prefill_chunk == "auto" else int(self.prefill_chunk)
+            policy = {
+                "folded": "coverage-fold2-v1",
+                "sampled": "coverage-v1",
+                "selective": "selective-v1",
+            }[self.attention]
+            identity["sampled_policy"] = f"{policy}-chunk-{chunk}"
+        return identity
+
     def save_kv(self, path):
         from inkling_kv.ssd_cache import save
 
@@ -494,6 +773,8 @@ class InklingKVAdapter(MlxAdapter):
     def load_kv(self, path, *, prompt_sha256=None, verify=True, config=None):
         from inkling_kv.ssd_cache import SnapshotMismatchError, load
 
+        if self._shared is not None:
+            raise ValueError("cannot load a snapshot inside shared_prefix")
         if prompt_sha256 is None:
             prompt_sha256 = getattr(self, "_prompt_sha256", None)
         if not prompt_sha256:
@@ -527,7 +808,7 @@ class InklingKVAdapter(MlxAdapter):
                 isinstance(kv, SlidingRingKVCache) != sliding
                 or (sliding and kv.window != cfg.sliding_window_size)
                 or keys.shape[1] != heads
-                or keys.shape[-1] * (4 if packed else 1) != dim
+                or keys.shape[-1] * (32 // kv.bits if packed else 1) != dim
                 or (kv.keys[1] if packed else keys).dtype != mx.bfloat16
             ):
                 raise SnapshotMismatchError(f"KV shape or dtype mismatch at visit {i}")
@@ -547,14 +828,16 @@ class InklingKVAdapter(MlxAdapter):
 
         if len(self.visit_is_sliding) != 48 or sum(self.visit_is_sliding) != 40:
             raise ValueError("Inkling 2 Mini requires 40 sliding and 8 global visits")
-        if self.kv_bits not in (None, 8):
-            raise ValueError("inkling-kv supports bf16 or 8-bit global KV")
+        if self.kv_bits not in (None, 4, 8):
+            raise ValueError("inkling-kv supports bf16, 4-bit or 8-bit global KV")
         return [
             CacheList(
                 SlidingRingKVCache(self.lm.config.sliding_window_size)
                 if sliding
                 else (
-                    GlobalQuantizedKVCache(self._capacity, self.kv_group_size)
+                    GlobalQuantizedKVCache(
+                        self._capacity, self.kv_group_size, bits=self.kv_bits, refine=self.kv_fit
+                    )
                     if self.kv_bits
                     else GlobalKVCache(self._capacity)
                 ),
@@ -810,6 +1093,8 @@ def make_adapter(engine: str, model: str, **kw) -> EngineAdapter:
             "reasoning_effort",
             "wired_limit",
         }
+        if engine == "inkling-kv":
+            allowed.update(("attention", "kv_fit"))
         adapter = InklingKVAdapter if engine == "inkling-kv" else MlxAdapter
         return adapter(model, **{k: v for k, v in kw.items() if k in allowed})
     if engine == "omlx":

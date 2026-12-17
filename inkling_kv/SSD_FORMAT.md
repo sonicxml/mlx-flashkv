@@ -16,6 +16,36 @@ and all nonempty conv slots, including conv state on global visits. Per-visit
 metadata records class, capacity/window, logical offset, end and written positions,
 and empty conv slots. Rings resume in their original physical layout.
 
+Quantized global arrays use MLX affine packing. Each uint32 contains eight
+4-bit or four 8-bit values in low-to-high order. The scale and bias arrays
+store one entry per group of 32, 64 or 128 channels. The header identifies
+the bit depth and group size. Restore validates the inferred channel count
+against the metadata shapes before reading tensor payloads. Document
+snapshots store the state before any question, including the final partial
+chunk, and use the document token hash as the prompt identity.
+
+Experimental sampled prefill uses the same layout with a distinct
+eight-byte magic, `INKKVS01`. The JSON also contains `sampled_policy`
+with the algorithm revision and effective chunk size. For example, the
+sampled auto policy uses `coverage-v1-chunk-1024` and folded uses
+`coverage-fold2-v1-chunk-1024`. Folded snapshots store all 48 visits after
+the transition to full-depth computation. A shared-prefix session saves only
+the active branch, without the in-memory checkpoint. Sampled and ordinary
+snapshots cannot be interchanged. A policy or chunk-size mismatch also
+fails when payload verification is disabled. Older readers reject the
+sampled magic. The restore reproduces the saved approximate states.
+
+Selective documents use `selective-v1-chunk-1024` in `sampled_policy`.
+They persist all 48 visits. Rows for skipped passes are seeded from the
+first pass for that chunk. The document ends with full-depth computation.
+The novelty detector is local to ingestion and is never resumed on reload.
+
+Fitted 4-bit snapshots require groups of 32 and `kv_fit` equal to
+`affine-ls3-v1`. Their magic is `INKKVF01` for ordinary attention or
+`INKKVQ01` for a sampled policy, including selective. The packed codes,
+scales and biases have the same dimensions as the original 4-bit layout.
+A different magic prevents older readers from mixing quantizers on append.
+
 Save writes a uniquely named sibling `.tmp` file with mandatory macOS F_NOCACHE, full-fsyncs,
 then atomically replaces the destination. Read also requires F_NOCACHE and
 never silently falls back to cached reads. Unsupported platforms raise the

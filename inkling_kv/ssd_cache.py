@@ -26,6 +26,9 @@ from inkling_kv.slab_io import set_nocache as _set_nocache
 ALIGN = PAGE_ALIGNMENT
 HEADER_SIZE = 1024 * 1024
 MAGIC = b"INKKV001"
+FIT_MAGIC = b"INKKVF01"
+SAMPLED_FIT_MAGIC = b"INKKVQ01"
+SAMPLED_MAGIC = b"INKKVS01"  # Older readers must reject approximate KV.
 
 
 class TensorEntry(TypedDict):
@@ -76,6 +79,8 @@ def save(path, cache, last, identity):
     visits = []
     for i, cl in enumerate(cache):
         kv, conv = cl.caches
+        if isinstance(kv, GlobalQuantizedKVCache) and kv.bits != kv.value_bits:
+            raise SnapshotMismatchError("asymmetric KV is in-memory only")
         visit = {
             "kind": type(kv).__name__,
             "offset": kv.offset,
@@ -130,7 +135,10 @@ def save(path, cache, last, identity):
             if len(encoded) + 16 > HEADER_SIZE:
                 raise SnapshotError("snapshot header exceeds reserved region")
             f.seek(0)
-            _write(f, MAGIC + struct.pack("<Q", len(encoded)) + encoded)
+            magic = SAMPLED_MAGIC if "sampled_policy" in identity else MAGIC
+            if "kv_fit" in identity:
+                magic = SAMPLED_FIT_MAGIC if "sampled_policy" in identity else FIT_MAGIC
+            _write(f, magic + struct.pack("<Q", len(encoded)) + encoded)
             f.flush()
             import fcntl
 
@@ -210,11 +218,18 @@ def _validate_manifest(header: dict) -> None:
         raise SnapshotIntegrityError("expected 40 sliding and 8 global visits")
     bits = header["kv_bits"]
     group = header["kv_group_size"]
-    if bits is not None and (bits != 8 or group not in (32, 64, 128) or type(group) is not int):
+    if "kv_fit" in header and (header["kv_fit"] != "affine-ls3-v1" or (bits, group) != (4, 32)):
+        raise SnapshotIntegrityError("invalid affine fit policy")
+    if bits is not None and (
+        type(bits) is not int
+        or bits not in (4, 8)
+        or group not in (32, 64, 128)
+        or type(group) is not int
+    ):
         raise SnapshotIntegrityError("invalid quantization settings")
     for i, v in enumerate(visits):
         sliding = v["kind"] == "SlidingRingKVCache"
-        packed = not sliding and bits == 8
+        packed = not sliding and bits is not None
         rows = v["window"] if sliding else v["capacity"]
         offset = v["offset"]
         if (
@@ -254,7 +269,7 @@ def _validate_manifest(header: dict) -> None:
             raise SnapshotIntegrityError(f"invalid KV layout at {i}")
         parts = [(shape, dtype)]
         if packed:
-            dim = shape[-1] * 4
+            dim = shape[-1] * (32 // bits)
             scale = tensors[f"{i}/keys/1"][1]
             if dim % group or scale not in _FLOATS:
                 raise SnapshotIntegrityError(f"invalid quantized KV at {i}")
@@ -274,7 +289,12 @@ def read_header(f, identity: dict | None = None) -> tuple[dict, int]:
     """Read and validate the bounded v1 header of an open snapshot."""
     try:
         prefix = f.read(16)
-        if len(prefix) != 16 or prefix[:8] != MAGIC:
+        if len(prefix) != 16 or prefix[:8] not in (
+            MAGIC,
+            SAMPLED_MAGIC,
+            FIT_MAGIC,
+            SAMPLED_FIT_MAGIC,
+        ):
             raise SnapshotIntegrityError("invalid snapshot magic or truncated prefix")
         length = struct.unpack("<Q", prefix[8:])[0]
         if length > HEADER_SIZE - 16:
@@ -289,6 +309,15 @@ def read_header(f, identity: dict | None = None) -> tuple[dict, int]:
             or header["version"] != 1
         ):
             raise SnapshotMismatchError("unsupported snapshot version")
+        if (prefix[:8] in (FIT_MAGIC, SAMPLED_FIT_MAGIC)) != ("kv_fit" in header):
+            raise SnapshotIntegrityError("fit policy disagrees with snapshot magic")
+        sampled = prefix[:8] in (SAMPLED_MAGIC, SAMPLED_FIT_MAGIC)
+        if sampled != ("sampled_policy" in header):
+            raise SnapshotIntegrityError("attention policy disagrees with snapshot magic")
+        if identity is not None and sampled != ("sampled_policy" in identity):
+            raise SnapshotMismatchError("sampled attention policy mismatch")
+        if identity is not None and header.get("kv_fit") != identity.get("kv_fit"):
+            raise SnapshotMismatchError("affine fit policy mismatch")
         for key, value in (identity or {}).items():
             if key not in header or header[key] != value:
                 raise SnapshotMismatchError(f"snapshot {key} mismatch")
@@ -378,7 +407,12 @@ def load(
             elif kind == "GlobalKVCache":
                 kv = GlobalKVCache(visit["capacity"])
             elif kind == "GlobalQuantizedKVCache":
-                kv = GlobalQuantizedKVCache(visit["capacity"], header["kv_group_size"])
+                kv = GlobalQuantizedKVCache(
+                    visit["capacity"],
+                    header["kv_group_size"],
+                    bits=header["kv_bits"],
+                    refine="kv_fit" in header,
+                )
             else:
                 raise SnapshotIntegrityError(f"unknown cache kind {kind}")
             for name in ("keys", "values"):

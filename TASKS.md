@@ -1,0 +1,32 @@
+# Phase 3B follow-up
+
+- [x] Stream global bias, sink and packed KV in Metal. Keep sliding attention bounded.
+- [x] Audit short-prompt logits against the independent baseline.
+- [x] Measure both formats through 128K and cold 8-bit reload at 256K.
+- [x] Profile all chunks at 32K and 128K. Measure isolated calls through 256K.
+- [x] Accelerate M5 global and sliding prefill and reduce temporary MoE traffic.
+- [x] Repeat 256K 8-bit generation with a bounded buffer cache. Zero swapouts and 4/4 recall.
+- [ ] Resolve the remaining code-sql flip at index 37 before changing the default.
+- [x] Share unpacked KV tiles across packed global prefix queries. Verify all 256 generated tokens through 256K.
+- [x] Measure NAX scheduling separately. Check packed prefetch, bias tiles and the 32K BF16 slowdown.
+- [x] Reduce repeated expert and loop memory traffic.
+- [ ] Repeat both cold reload modes at 256K with the optimized runtime. Verify zero swapouts across the whole case.
+- [x] Compare tile, strided and adaptive sampling against full attention. Keep approximation opt-in.
+- [x] Run sampled 512K 8-bit generation. Verify 4/4 recall, zero swapouts and bounded scratch.
+- [x] Evaluate sampled prefill on real background documents with distant multi-hop and aggregation tasks.
+- [x] Check working-set headroom and run a full 1M session with 4-bit KV, including byte checks on both SSD paths.
+- [x] Measure document preparation, follow-up and cold restart separately through 1M. Grade direct visible output separately.
+- [x] Measure adaptive pass skipping independently through 256K. Keep it out of persistent sessions.
+- [ ] Evaluate multi-document and natural text questions across seeds, including ordering and no-answer cases.
+- [x] Test one and two passes on document body chunks. Record the 256K two-pass failure and retain the reference default.
+- [x] Verify serial prefix reuse against independent prefill, including exact cache payloads and 256 tokens through 128K.
+- [ ] Test diverse questions, long variable suffixes and multi-document workloads before generalizing the reuse results.
+- [x] Time selective ingestion at 1M and measure the cost of the fallback on project text.
+- [x] Fit 4-bit KV at fixed storage and compare logit drift, visible recall and both SSD paths.
+- [x] Reduce time on diverse documents with all three passes and equal answer streams through 1M.
+- [ ] Check recall on facts expressed with familiar vocabulary and test ordering across more seeds before promoting selective mode.
+- [x] Freeze mixed-document inputs, multi-hop and comparison questions, visible scoring, and five-seed sweeps through 512K with three seeds at 1M.
+- [x] Measure asymmetric KV and logit drift. Keep both mixed widths experimental.
+- [x] Profile all 1M chunks and evaluate two fixed reduced-depth policies, including a calibrated KV projection. Reject both for recall loss.
+- [x] Audit final-layer KV writes against cache payloads and continuation tokens and add a paired real-document gate.
+- [ ] Reach ten minutes with preserved quality. Test a model trained for fewer recurrent passes on independently held-out documents.
