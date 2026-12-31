@@ -87,7 +87,7 @@ def contexts(data, *, memory):
         chart.label(center, 926, window, 46, INK, anchor="mm", bold=True)
     seeds = [len(rows[n, "4"]["seeds"]) for n in windows]
     note = (
-        "BF16 exceeded capacity at 1M."
+        "BF16 not run at 1M."
         if memory
         else (f"{seeds[0]} seeds through 512K, {seeds[-1]} at 1M. BF16 omitted at 1M.")
     )
