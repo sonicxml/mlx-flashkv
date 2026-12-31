@@ -97,11 +97,16 @@ def swap_usage() -> str:
     return sysctl("vm.swapusage")
 
 
-def swap_used_gib(usage: str) -> float | None:
+def swap_used_mb(usage: str) -> float | None:
     match = re.search(r"\bused\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGT])", usage)
     if not match:
         return None
-    return round(float(match[1]) * 1024 ** ("KMGT".index(match[2]) - 2), 4)
+    return float(match[1]) * 1024 ** ("KMGT".index(match[2]) - 1)
+
+
+def swap_used_gib(usage: str) -> float | None:
+    used = swap_used_mb(usage)
+    return None if used is None else round(used / 1024, 4)
 
 
 def memory_pressure_level() -> int | None:
