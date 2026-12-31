@@ -49,7 +49,7 @@ The published runs used an Apple M5 Pro with 48 GB unified memory, macOS 27.2.1 
 | 8-bit | 35.81 GiB | 167,075 |
 | K8/V4 | 32.80 GiB | 96,232 |
 | K4/V8 | 32.80 GiB | 21,316 |
-| BF16 | Exceeds capacity | Skipped |
+| BF16 | Not run | Skipped |
 
 Source — [real-document measurements](results/real_documents.json) and [capacity analysis](REAL_EVAL.md). BF16 global KV alone needs roughly 32 GiB at 1M, leaving too little for weights and workspaces. Peak Metal measures allocations within unified memory. System swapouts can include other applications, so affected runs are unreliable for timing comparisons.
 
