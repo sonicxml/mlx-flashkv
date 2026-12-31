@@ -2,8 +2,10 @@
 
 import argparse
 from pathlib import Path
+from textwrap import shorten
 
-from bench.adapters import InklingKVAdapter
+from bench import telemetry as tm
+from bench.adapters import GenResult, InklingKVAdapter
 from bench.run import DEFAULT_MODEL, DEFAULT_REVISION, GpuLock
 
 DIRECT = "<|message_model|><|content_text|>"
@@ -36,6 +38,57 @@ def final_answer(text):
     return text.rsplit("<|content_text|>", 1)[1].split("<|end_message|>", 1)[0].strip()
 
 
+def question_stats(number: int, result: GenResult) -> str:
+    ttft = f"{result.ttft_s:.4f} s" if result.ttft_s is not None else "n/a"
+    rate = f"{result.decode_tok_s:.2f} tok/s" if result.decode_tok_s is not None else "n/a"
+    return (
+        f"Q{number}  Document + question: {result.prompt_tokens:,} tokens\n"
+        f"    TTFT {ttft} | Decode {rate} | {len(result.tokens):,} generated"
+    )
+
+
+def summary(args, stats, document_tokens, questions, before):
+    vm_before, swap_before = before
+    swap_after = tm.swap_used_mb(tm.swap_usage())
+    pages = tm.vm_delta(vm_before, tm.vm_stat()).get("swapouts")
+    swap = "n/a"
+    if swap_before is not None and swap_after is not None:
+        swap = f"{swap_after - swap_before:+,.2f} MB"
+    lines = ["--- Document stats ---"]
+    if args.label:
+        lines.append("Corpus: " + shorten(args.label, width=58, placeholder="..."))
+    lines.extend(
+        [
+            f"Document: {document_tokens:,} tokens",
+            f"{args.kv_bits}-bit KV, {args.attention} attention, "
+            f"terminal-kv {'on' if args.terminal_kv else 'off'}",
+            f"Peak unified memory (MLX): {tm.mlx_peak_memory() / 1024**3:.2f} GiB",
+            f"System swap change: {swap} | Swapout pages: {pages if pages is not None else 'n/a'}",
+        ]
+    )
+    if "load" in stats:
+        load = stats["load"]
+        lines.extend(
+            [
+                "Mode: cold resume",
+                f"Verified snapshot load: {load['seconds']:.2f} s | {load['file_gib']:.2f} GiB",
+                f"Cold resume to document ready: {stats['ready_s']:.2f} s",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "Mode: build",
+                f"Document prefill: {stats['prefill']['prefill_s']:.2f} s",
+            ]
+        )
+        if "save" in stats:
+            save = stats["save"]
+            lines.append(f"Snapshot save: {save['seconds']:.2f} s | {save['file_gib']:.2f} GiB")
+        lines.append(f"Total to document ready: {stats['ready_s']:.2f} s")
+    return "\n".join([*lines, *questions])
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("document", type=Path)
@@ -53,7 +106,11 @@ def main():
         "--terminal-kv", action="store_true", help="skip unused last-layer outputs on body chunks"
     )
     p.add_argument("--kv-fit", action="store_true", help="refine 4-bit affine groups of 32")
+    p.add_argument("--stats", action="store_true", help="print run statistics after all questions")
+    p.add_argument("--label", metavar="TEXT", help="short public corpus description for --stats")
     args = p.parse_args()
+    before = (tm.vm_stat(), tm.swap_used_mb(tm.swap_usage())) if args.stats else None
+    questions = []
     if args.max_tokens < 1:
         p.error("max-tokens must be positive")
     text = args.document.read_text(encoding="utf-8")
@@ -86,6 +143,8 @@ def main():
                 def ask(prompt):
                     suffix = encode(prompt, direct=args.direct)
                     result = a.generate(doc + suffix, args.max_tokens)
+                    if args.stats:
+                        questions.append(question_stats(len(questions) + 1, result))
                     print(
                         final_answer((DIRECT if args.direct else "") + result.text)
                         or "[No final answer within the generation budget.]"
@@ -110,6 +169,8 @@ def main():
                             ask(prompt)
                         except ValueError as exc:
                             print(exc)
+                if before is not None:
+                    print("\n" + summary(args, stats, len(doc), questions, before))
         finally:
             a.close()
 
